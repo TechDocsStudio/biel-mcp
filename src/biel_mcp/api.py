@@ -9,7 +9,6 @@ import time
 import zlib
 from collections import Counter
 from contextlib import asynccontextmanager
-from hmac import compare_digest
 from typing import Any
 
 import httpx
@@ -67,9 +66,6 @@ class UpstreamBudget:
                 self._sources[source] -= 1
                 if not self._sources[source]:
                     del self._sources[source]
-
-
-_DEFAULT_BUDGET = UpstreamBudget()
 
 
 def _check_json_budget(value, limits):
@@ -134,6 +130,11 @@ async def _read_bounded_response(response, limits):
 
 
 async def _bounded_request(upstream, method, url, *, budget, source, **kwargs):
+    if budget is None:
+        async with upstream.stream(method, url, **kwargs) as response:
+            await response.aread()
+            return response
+
     async def transfer():
         async with upstream.stream(
             method, url, follow_redirects=False, timeout=REQUEST_TIMEOUT, **kwargs
@@ -232,7 +233,9 @@ def create_success_response(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
-def validate_biel_request(arguments: dict[str, Any]) -> str | None:
+def validate_biel_request(
+    arguments: dict[str, Any], *, limits: UpstreamLimits | None = None
+) -> str | None:
     """Validate Biel.ai request arguments. Returns error message if invalid, None if valid."""
     mode = arguments.get("mode", "answer")
     for name, maximum in (
@@ -243,8 +246,10 @@ def validate_biel_request(arguments: dict[str, Any]) -> str | None:
         ("project_slug", MAX_PROJECT_SLUG_CHARS),
     ):
         value = arguments.get(name, "")
-        if not isinstance(value, str) or len(value) > maximum:
-            return f"Invalid or oversized {name.replace('_', ' ')}"
+        if not isinstance(value, str):
+            return f"Invalid {name.replace('_', ' ')}"
+        if limits is not None and len(value) > maximum:
+            return f"Oversized {name.replace('_', ' ')}"
     if mode != "get" and (
         not isinstance(arguments.get("message"), str)
         or not arguments["message"].strip()
@@ -480,23 +485,6 @@ async def query_biel_api(
             None,
             None,
         )
-    captured_key = (defaults or {}).get("api_key", "")
-    provided_key = arguments.get("api_key", "")
-    if (
-        captured_key
-        and provided_key
-        and (
-            not isinstance(provided_key, str)
-            or not compare_digest(
-                provided_key.encode("utf-8"), captured_key.encode("utf-8")
-            )
-        )
-    ):
-        return (
-            create_error_response("The API key is fixed by this connection."),
-            None,
-            None,
-        )
     requested_chat = arguments.get("chat_uuid")
     session_chat = (defaults or {}).get("chat_uuid")
     session_token = (defaults or {}).get("restore_token")
@@ -559,7 +547,9 @@ async def query_biel_api(
             arguments["chat_uuid"] = defaults["chat_uuid"]
 
     # Validate input
-    validation_error = validate_biel_request(arguments)
+    validation_error = validate_biel_request(
+        arguments, limits=budget.limits if budget is not None else None
+    )
     if validation_error:
         return create_error_response(validation_error), None, None
 
@@ -592,10 +582,11 @@ async def query_biel_api(
 
     headers = {
         "Content-Type": "application/json",
-        "Accept-Encoding": "gzip, deflate",
         "X-Biel-Source": "mcp",  # Identifies requests coming from the MCP server
         "X-MCP-Transport": transport,
     }
+    if budget is not None:
+        headers["Accept-Encoding"] = "gzip, deflate"
     if api_key:
         headers["Authorization"] = f"Api-Key {api_key}"
     # Restore capabilities are session state, never a caller-controlled tool
@@ -648,7 +639,6 @@ async def query_biel_api(
                 }
             else:
                 request_kwargs["json"] = payload
-            budget = budget or _DEFAULT_BUDGET
             response = await _bounded_request(
                 upstream,
                 method,
@@ -662,7 +652,8 @@ async def query_biel_api(
 
             if response.status_code in (200, 201):
                 data = response.json()
-                _check_json_budget(data, budget.limits)
+                if budget is not None:
+                    _check_json_budget(data, budget.limits)
                 if not isinstance(data, dict):
                     raise ValueError("Invalid Biel.ai response")
                 if mode == "search":
@@ -675,7 +666,7 @@ async def query_biel_api(
                     formatted_response = format_document_response(data)
                 else:
                     formatted_response = format_biel_response(data)
-                if (
+                if budget is not None and (
                     len(formatted_response.encode("utf-8"))
                     > budget.limits.max_result_bytes
                 ):
@@ -684,7 +675,10 @@ async def query_biel_api(
                     )
                 if mode == "answer" and any(
                     data.get(field) is not None
-                    and (not isinstance(data[field], str) or len(data[field]) > 8192)
+                    and (
+                        not isinstance(data[field], str)
+                        or (budget is not None and len(data[field]) > 8192)
+                    )
                     for field in ("chat_uuid", "restore_token")
                 ):
                     raise ValueError("Invalid conversation credentials")

@@ -86,17 +86,15 @@ Conversation state expires after 15 minutes of inactivity with the default timeo
 
 ## Troubleshooting
 
-Public projects do not need an API key. For a server running this package revision, private projects use `Authorization: Api-Key YOUR_API_KEY` on every HTTP request. The key needs `search` permission for retrieval and `chats_create` for generated answers. Configure the header in the client's private HTTP settings, not in the endpoint URL.
+Public projects do not need an API key. Private projects need a key with `search` permission for retrieval and `chats_create` for generated answers. Native HTTP clients can send `Authorization: Api-Key YOUR_API_KEY` in their private header settings. Existing `api_key` query parameters remain accepted by default. Keep keys out of shared configuration and logs.
 
-Existing hosted installations may run an older package revision. Follow the endpoint supplied by that installation until its operator coordinates the header-authentication upgrade. This local package change does not upgrade a hosted service.
-
-A `domain` query parameter is needed when allowed domains are configured. See [connection parameters](https://docs.biel.ai/integrations/mcp-server#configuration-parameters) before connecting a private or domain-restricted project. Keep keys out of shared configuration and logs. New self-hosted installations reject `api_key` query parameters by default.
+Use the endpoint supplied by the hosted installation. A `domain` query parameter is needed when allowed domains are configured. See [connection parameters](https://docs.biel.ai/integrations/mcp-server#configuration-parameters). This package change does not upgrade a hosted service.
 
 ## Self-hosting (optional)
 
 Use Python 3.10 or later. The server uses `MCPServer` from the official Python MCP SDK 2.3.
 
-Streamable HTTP is available at `/mcp/PROJECT_SLUG` and `/v2/PROJECT_SLUG/mcp`. Existing hosted endpoint configurations continue to work. Legacy SSE is disabled by default. Operators can enable `/sse?project_slug=PROJECT_SLUG` with `BIEL_MCP_ENABLE_SSE=true` or `create_app(enable_sse=True)`. Its client follows the `/messages/` endpoint announced by the server and must send the same authorization header on both requests. Streams expire after 120 seconds with default limits, so clients must reconnect.
+Streamable HTTP is available at `/mcp/PROJECT_SLUG` and `/v2/PROJECT_SLUG/mcp`. Legacy SSE at `/sse?project_slug=PROJECT_SLUG` remains enabled by default. Set `BIEL_MCP_ENABLE_SSE=false` or `create_app(enable_sse=False)` to disable it. The SSE client follows the `/messages/` endpoint announced by the server.
 
 Run standalone SSE with one process. Its live connection belongs to that process. For an HTTP deployment with multiple workers, provide shared session and conversation storage through the application factory. The Django integration uses its shared cache. The standalone default stores this state in memory, so restarting it loses conversations.
 
@@ -131,7 +129,7 @@ from biel_mcp.server import app
 
 Use `create_app()` from the same module for an independent application instance. Pass `api_base_url` for the backend origin. Streamable HTTP is the default transport.
 
-The default Host allowlist accepts only `localhost`, `127.0.0.1` and `[::1]`, including their ports. Requests carrying an Origin header are rejected unless it appears in the explicit `allowed_origins` list. When mounting the app, configure the external Host names and browser Origins that the host application actually serves:
+By default, the application preserves the existing hosted Host, Origin and CORS behavior. Operators can enable explicit Host and Origin checks when their deployment is configured for them:
 
 ```python
 from biel_mcp.server import create_app
@@ -142,39 +140,31 @@ app = create_app(
 )
 ```
 
-Host entries are authorities without a scheme and may end in `:*` to allow ports. Origins are exact HTTP(S) origins without a path. Wildcard Hosts or Origins cannot disable the boundary. CORS exposes only explicitly allowed Origins.
+Host entries are authorities without a scheme and may end in `:*` to allow ports. Origins are exact HTTP(S) origins without a path. Explicit allowlists reject wildcard entries. Omitting these options leaves policy with the hosting application.
 
-For shared state, pass `store` and `conversation_store` implementing the bounded `SessionStore` contract in `biel_mcp.sessions`. An adapter must declare `bounded_admission_version = 1`, provide `SessionLimits`, and atomically enforce record-count, byte, tenant/source and lifetime ceilings during creation and updates. Older unbounded adapters are rejected at startup. With default in-memory storage, both record kinds share ceilings of 1,024 records total, 128 per project, 64 per source, 16 KiB per record and 8 MiB total. Idle expiry defaults to 15 minutes and absolute lifetime to one hour. `SessionLimits` allows positive finite overrides. Transport and conversation IDs use separate typed namespaces. Native HTTP clients must repeat the same project, backend and API key when resuming or deleting a session.
+For shared state, existing `SessionStore` adapters continue to work with their original methods and UUID keys. Existing records remain readable. The default in-memory store retains its previous idle-expiry behavior. HTTP session lookup checks the project and backend. Existing private sessions can continue with `Mcp-Session-Id` alone. An explicitly supplied different HTTP key is rejected. Tool-level `api_key` arguments retain their existing behavior.
 
-Before upgrading an embedded host, adapt and test its shared-store implementation against this contract. The existing Django cache adapter needs atomic bounded admission and support for typed storage keys before its package dependency can be updated. Coordinate that migration with the mounted application's Host and Origin allowlists.
+Bounded storage is optional. Passing `InMemorySessionStore(limits=SessionLimits(...))` enables quotas and typed storage namespaces. Shared adapters can opt in by declaring `bounded_admission_version = 1`, providing `SessionLimits`, and implementing atomic bounded admission and updates. Upgrading Django's cache adapter to that contract remains pending. This change does not change Biel's package pin.
 
 Uvicorn starts the application's ASGI lifespan automatically. When mounting it inside another ASGI application, the host must enter `app.router.lifespan_context(app)` during startup and exit it during shutdown. Mounting an HTTP subapplication does not start its resources automatically.
 
 Set `BIEL_BASE_URL` to select your Biel backend when running the CLI. `BIEL_ALLOWED_BASE_URLS` is a comma-separated list of backend origins the operator allows. A client-supplied `base_url` must match that list. `BIEL_MCP_READ_TIMEOUT_SECONDS` sets the upstream read timeout, with a default of 600 seconds.
 
-The CLI listens on `127.0.0.1` by default and does not trust Uvicorn proxy headers. Set `BIEL_MCP_HOST` to change the listener, `BIEL_MCP_ALLOWED_HOSTS` to a comma-separated Host allowlist, and `BIEL_MCP_ALLOWED_ORIGINS` to a comma-separated browser Origin allowlist. HTTP attribution uses the actual peer by default. Applications may explicitly configure trusted proxy CIDRs when calling the IP resolver.
+The CLI retains its `0.0.0.0` listener and Uvicorn proxy-header defaults. Set `BIEL_MCP_HOST` to change the listener and `BIEL_MCP_PROXY_HEADERS=false` to disable proxy-header handling. `BIEL_MCP_ALLOWED_HOSTS` and `BIEL_MCP_ALLOWED_ORIGINS` configure explicit allowlists. HTTP attribution uses the ASGI peer unless trusted proxy CIDRs are explicitly supplied to the IP resolver. Configure the ASGI server's proxy trust for your deployment.
 
-`BIEL_MCP_ALLOW_LEGACY_QUERY_API_KEY=true` enables temporary compatibility with old URL-key clients. Prefer migrating clients to headers. This option does not permit a different key to reuse a session, and conflicting header/query credentials are rejected.
+Query API keys remain enabled for compatibility. Operators can migrate clients to headers, then set `BIEL_MCP_ALLOW_LEGACY_QUERY_API_KEY=false`. To require the captured API key on each session request, opt in with `BIEL_MCP_REQUIRE_SESSION_API_KEY=true` or `create_app(require_session_api_key=True)`. Conflicting header/query credentials are always rejected.
 
 ### HTTP resource limits
 
-The ASGI boundary rejects oversized bodies before SDK parsing, including chunked uploads. JSON batches are rejected. Default limits apply per server process:
+Additional HTTP limits apply only when an operator passes `HTTPResourceLimits` as `create_app(http_limits=...)`. The existing SDK body allowance and transport behavior remain the defaults.
 
-| Resource | Default |
-| --- | --- |
-| Request body | 1 MiB |
-| JSON structure | 10,000 nodes, depth 32 |
-| Body upload deadline | 10 seconds |
-| Active HTTP requests and tool executions | 32 total, 4 per peer |
-| Request admission | 600 per minute total, 60 per peer |
-| Rate-limit identities retained | 1,024 |
-| Open transport streams | 4 total, 1 per peer |
-| Stream lifetime | 120 seconds |
-| Tool/request deadline | Upstream read timeout plus 30 seconds |
+An explicit limits instance adds body and JSON budgets, upload deadlines, request admission and concurrency limits, bounded streams and tool deadlines. Excess work is rejected rather than queued. Limits apply per process. Multi-process hosts must account for aggregate capacity.
 
-Admission rejects excess work instead of creating an unbounded queue. Timed-out work releases its slots. Native SSE message posts also use the tool-execution budget, independently of their short HTTP acknowledgement. Operators can pass an `HTTPResourceLimits` instance as `create_app(http_limits=...)` to adjust positive finite ceilings. A multi-process host must account for the per-process limits when setting its aggregate service capacity.
+Upstream limits are also optional. Pass `UpstreamBudget(UpstreamLimits(...))` as `create_server(upstream_budget=...)` or to an API helper's `budget` argument to enable response byte, JSON, formatted-output, concurrency and total-deadline limits. New field-length caps apply only with that explicit budget. Without it, existing client timeouts and input/output sizes remain supported.
 
-Upstream Biel.ai requests have a separate per-process budget, including stdio clients: 16 active requests total and 4 per source, with 2 MiB limits on transferred bytes, decompressed responses and formatted results. Their total deadline is the configured upstream read timeout plus 30 seconds, or 630 seconds by default.
+### Pending hardening
+
+Enforcing the new storage contract, restricting tool-level credential overrides, requiring header authentication on every request, restricting Host/Origin and listeners, disabling SSE, and enabling new resource ceilings by default require coordinated deployment or client changes. These defaults remain pending. The corresponding Daybreak findings must not be treated as fully resolved by optional controls alone.
 
 ### Docker deployment
 
@@ -184,10 +174,10 @@ docker compose up -d --build
 
 # Or Docker directly
 docker build -t biel-mcp .
-docker run -d -e BIEL_MCP_HOST=0.0.0.0 -p 127.0.0.1:7832:7832 biel-mcp
+docker run -d -p 7832:7832 biel-mcp
 ```
 
-Compose publishes the container only on the host's loopback interface. Exposing it through another interface requires an explicit listener and Host/Origin configuration.
+Compose retains its existing port publication. Configure the listener, proxy and allowlists for the deployment before enabling restrictive options.
 
 ## Support
 

@@ -15,11 +15,6 @@ from pydantic import Field
 from . import api
 from .config import (
     DEFAULT_BASE_URL,
-    MAX_API_KEY_CHARS,
-    MAX_DOMAIN_CHARS,
-    MAX_MESSAGE_CHARS,
-    MAX_METADATA_CHARS,
-    MAX_QUERY_CHARS,
     SERVER_NAME,
     SERVER_VERSION,
 )
@@ -60,15 +55,13 @@ ApiKey = Annotated[
     str,
     Field(
         strict=True,
-        max_length=MAX_API_KEY_CHARS,
-        description="API key for a public stateless connection (optional); never overrides captured authorization",
+        description="API key for the Biel.ai request (optional)",
     ),
 ]
 Domain = Annotated[
     str,
     Field(
         strict=True,
-        max_length=MAX_DOMAIN_CHARS,
         description="Domain URL if Allowed domains is enabled (optional)",
     ),
 ]
@@ -150,23 +143,6 @@ def create_server(
                 return result_from_api(
                     api.create_error_response("Unexpected tool arguments.")
                 )
-            if isinstance(arguments, dict):
-                provided_key = arguments.get("api_key", "")
-                bound = request_context(ctx)
-                captured = bound.defaults.get("api_key", "")
-                if (
-                    provided_key
-                    and isinstance(provided_key, str)
-                    and (captured or bound.session_id)
-                    and not compare_digest(
-                        provided_key.encode("utf-8"), captured.encode("utf-8")
-                    )
-                ):
-                    return result_from_api(
-                        api.create_error_response(
-                            "The API key is fixed by this connection; use its Authorization header."
-                        )
-                    )
         return await call_next(ctx)
 
     @asynccontextmanager
@@ -199,7 +175,6 @@ def create_server(
             str,
             Field(
                 strict=True,
-                max_length=MAX_MESSAGE_CHARS,
                 description="Question for Biel.ai to answer",
             ),
         ],
@@ -209,7 +184,6 @@ def create_server(
             str,
             Field(
                 strict=True,
-                max_length=MAX_METADATA_CHARS,
                 description="Metadata to tag the conversation source (optional)",
             ),
         ] = "",
@@ -260,7 +234,8 @@ def create_server(
                 )
 
         validation_error = api.validate_biel_request(
-            {**arguments, "project_slug": defaults.get("project_slug", "")}
+            {**arguments, "project_slug": defaults.get("project_slug", "")},
+            limits=upstream_budget.limits if upstream_budget is not None else None,
         )
         if validation_error:
             return result_from_api(api.create_error_response(validation_error))
@@ -340,7 +315,6 @@ def create_server(
             str,
             Field(
                 strict=True,
-                max_length=MAX_QUERY_CHARS,
                 description="Documentation question or search terms",
             ),
         ],

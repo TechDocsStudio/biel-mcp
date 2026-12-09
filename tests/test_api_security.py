@@ -187,7 +187,7 @@ class UpstreamSecurityTest(IsolatedAsyncioTestCase):
         self.assertTrue(stream.closed)
         self.assertEqual((budget._active, dict(budget._sources)), (0, {}))
 
-    async def test_direct_api_bounds_and_key_override_reject_before_network(self):
+    async def test_explicit_direct_api_bounds_reject_before_network(self):
         requests = []
 
         def backend(request):
@@ -205,15 +205,120 @@ class UpstreamSecurityTest(IsolatedAsyncioTestCase):
                     {"message": "question", field: value},
                     {"project_slug": "docs"},
                     client=client,
+                    budget=api.UpstreamBudget(),
                 )
                 self.assertTrue(result["isError"])
-            result, _, _ = await api.query_biel_ai(
-                {"message": "question", "api_key": "key-b"},
-                {"project_slug": "docs", "api_key": "key-a"},
+        self.assertEqual(requests, [])
+
+
+class DefaultAPICompatibilityTest(IsolatedAsyncioTestCase):
+    async def test_explicit_api_key_preserves_override_of_connection_default(self):
+        requests = []
+
+        def backend(request):
+            requests.append(request)
+            return httpx.Response(200, json=answer())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client:
+            for captured_key in ("", "key-a"):
+                result, _, _ = await api.query_biel_ai(
+                    {"message": "question", "api_key": "key-b"},
+                    {"project_slug": "docs", "api_key": captured_key},
+                    client=client,
+                )
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(requests[-1].headers["Authorization"], "Api-Key key-b")
+        self.assertEqual(len(requests), 2)
+
+    async def test_default_lengths_and_large_decoded_response_reach_the_backend(self):
+        requests = []
+        payload = answer()
+        text = "x" * (2 * 1024 * 1024 + 1)
+        payload["ai_message"]["message"] = text
+        streams = []
+
+        def backend(request):
+            requests.append(request)
+            if request.url.path.endswith("/search/"):
+                return httpx.Response(200, json={"results": []})
+            stream = Stream([json.dumps(payload).encode()])
+            streams.append(stream)
+            return httpx.Response(200, stream=stream)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client:
+            result, chat, token = await api.query_biel_ai(
+                {
+                    "message": "m" * 10001,
+                    "metadata": "d" * 8193,
+                    "domain": "https://example.com/" + "p" * 2049,
+                    "api_key": "k" * 4097,
+                },
+                {"project_slug": "docs"},
                 client=client,
             )
-            self.assertTrue(result["isError"])
-        self.assertEqual(requests, [])
+            self.assertFalse(result["isError"], str(result)[:100])
+            self.assertTrue(result["content"][0]["text"].endswith(text))
+            self.assertEqual((chat, token), ("chat", "capability"))
+            self.assertEqual(len(json.loads(requests[0].content)["message"]), 10001)
+            result, _, _ = await api.query_biel_search(
+                {"query": "q" * 4001}, {"project_slug": "docs"}, client=client
+            )
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(len(requests[-1].url.params["q"]), 4001)
+        self.assertTrue(all(stream.closed for stream in streams))
+
+    async def test_default_gzip_decoding_and_client_encoding_preferences_are_preserved(
+        self,
+    ):
+        requests = []
+        compressed = gzip.compress(json.dumps(answer()).encode())
+        stream = Stream([compressed])
+
+        def backend(request):
+            requests.append(request)
+            return httpx.Response(
+                200, stream=stream, headers={"Content-Encoding": "gzip"}
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(backend),
+            headers={"Accept-Encoding": "gzip, br"},
+        ) as client:
+            result, _, _ = await api.query_biel_ai(
+                {"message": "question"}, {"project_slug": "docs"}, client=client
+            )
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(requests[0].headers["Accept-Encoding"], "gzip, br")
+        self.assertTrue(stream.closed)
+
+    async def test_default_does_not_add_global_or_source_admission(self):
+        gate, entered = asyncio.Event(), asyncio.Event()
+        streams = []
+
+        def backend(request):
+            stream = Stream([json.dumps(answer()).encode()], gate=gate)
+            streams.append(stream)
+            if len(streams) == 20:
+                entered.set()
+            return httpx.Response(200, stream=stream)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client:
+            tasks = [
+                asyncio.create_task(
+                    api.query_biel_ai(
+                        {"message": "question"}, {"project_slug": "docs"}, client=client
+                    )
+                )
+                for _ in range(20)
+            ]
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                self.assertEqual(len(streams), 20)
+            finally:
+                gate.set()
+                results = await asyncio.gather(*tasks)
+        self.assertTrue(all(not result[0]["isError"] for result in results))
+        self.assertTrue(all(stream.closed for stream in streams))
 
 
 class ToolAdmissionSecurityTest(IsolatedAsyncioTestCase):
@@ -222,7 +327,14 @@ class ToolAdmissionSecurityTest(IsolatedAsyncioTestCase):
 
         def backend(request):
             self.requests.append(request)
-            return httpx.Response(200, json=answer())
+            return httpx.Response(
+                200,
+                json=(
+                    {"results": []}
+                    if request.url.path.endswith("/search/")
+                    else answer()
+                ),
+            )
 
         self.upstream = httpx.AsyncClient(transport=httpx.MockTransport(backend))
         self.manager = SessionManager()
@@ -240,8 +352,29 @@ class ToolAdmissionSecurityTest(IsolatedAsyncioTestCase):
         current_request.reset(self.token)
         await self.upstream.aclose()
 
+    async def test_default_sdk_accepts_previous_lengths_without_new_schema_caps(self):
+        server = create_server(client=self.upstream)
+        async with Client(server) as client:
+            for tool, arguments in (
+                ("biel_ai", {"message": "m" * 10001}),
+                ("biel_search", {"query": "q" * 4001}),
+                ("biel_ai", {"message": "question", "metadata": "d" * 8193}),
+            ):
+                result = await client.call_tool(tool, arguments)
+                self.assertFalse(result.is_error, result)
+        tools = await server.list_tools()
+        for tool in tools:
+            for field in ("message", "query", "metadata", "domain", "api_key"):
+                if field in tool.input_schema["properties"]:
+                    self.assertNotIn(
+                        "maxLength", tool.input_schema["properties"][field]
+                    )
+        self.assertEqual(len(self.requests), 3)
+
     async def test_sdk_bounds_and_full_storage_reject_before_generation(self):
-        async with Client(create_server(client=self.upstream)) as client:
+        async with Client(
+            create_server(client=self.upstream, upstream_budget=api.UpstreamBudget())
+        ) as client:
             for tool, arguments in (
                 ("biel_ai", {"message": "x" * 10001}),
                 ("biel_search", {"query": "x" * 4001}),
@@ -279,14 +412,27 @@ class ToolAdmissionSecurityTest(IsolatedAsyncioTestCase):
                 self.requests[-1].headers["Authorization"], "Api-Key key-a"
             )
 
-    async def test_legacy_public_transport_cannot_store_private_credentials_under_a_public_authority(
+    async def test_legacy_tools_preserve_explicit_key_on_public_and_private_connections(
         self,
     ):
-        self.context.sessions = SessionManager(kind="transport")
-        self.context.session_id = await self.context.sessions.create_session("docs")
-        async with Client(create_server(client=self.upstream)) as client:
-            result = await client.call_tool(
-                "biel_ai", {"message": "question", "api_key": "private-key"}
+        for captured_key in ("", "key-a"):
+            self.context.defaults["api_key"] = captured_key
+            self.context.sessions = SessionManager(kind="transport")
+            self.context.session_id = await self.context.sessions.create_session(
+                "docs", api_key=captured_key
             )
-            self.assertTrue(result.is_error)
-        self.assertEqual(self.requests, [])
+            async with Client(create_server(client=self.upstream)) as client:
+                for name, arguments in (
+                    ("biel_ai", {"message": "question", "api_key": "key-b"}),
+                    ("biel_search", {"query": "question", "api_key": "key-b"}),
+                ):
+                    result = await client.call_tool(name, arguments)
+                    self.assertFalse(result.is_error, result)
+                    self.assertEqual(
+                        self.requests[-1].headers["Authorization"], "Api-Key key-b"
+                    )
+            record = await self.context.sessions.get_session(self.context.session_id)
+            self.assertEqual(record["api_key"], captured_key)
+            self.assertEqual(record["chat_uuid"], "chat")
+            self.assertEqual(record["restore_token"], "capability")
+        self.assertEqual(len(self.requests), 4)

@@ -55,9 +55,9 @@ For private projects on a server running this package revision, configure the na
 }
 ```
 
-The key needs `search` permission for retrieval and `chats_create` for generated answers. Send the same header on every session request. Do not append the key to the endpoint URL or put it in shared files, public listings, or widget markup. Client configuration formats differ, so use the client's documented header settings. Prefer native HTTP support for authenticated connections.
+The key needs `search` permission for retrieval and `chats_create` for generated answers. Keep the same key when continuing a conversation. Do not append the key to the endpoint URL or put it in shared files, public listings, or widget markup. Client configuration formats differ, so use the client's documented header settings. Prefer native HTTP support for authenticated connections.
 
-Older hosted installations may still supply URL-key endpoints. Do not silently rewrite an existing working hosted configuration: the operator must coordinate the package and client upgrade. New self-hosted servers reject query keys by default. An operator can explicitly enable temporary legacy URL-key compatibility during migration.
+Existing URL-key endpoints remain supported by default. Do not silently rewrite a working hosted configuration. Operators can disable query keys after coordinating a header-authentication migration. Existing sessions can continue using their session identifier without repeating the key unless the operator explicitly requires it.
 
 ## Verify the installation
 
@@ -85,10 +85,10 @@ Keep conversation IDs in the current user's conversation. Search and document re
 ## Troubleshooting
 
 - **404**: verify the endpoint and project slug. If an existing session has expired, reconnect.
-- **Connection refused**: check that the client can reach the endpoint host. Self-hosted servers listen on loopback by default.
-- **421 or an Origin rejection**: ask the self-hosted operator to configure the actual Host name and browser Origin in the allowlists. Do not disable Host/Origin checks or use wildcard CORS.
+- **Connection refused**: check that the client can reach the endpoint host. Self-hosted servers retain their existing listener defaults.
+- **421 or an Origin rejection**: ask the self-hosted operator to configure the actual Host name and browser Origin in the allowlists. Explicit allowlists are optional and must match the deployment.
 - **429 or 413**: the server rejected an admission, session or input-size limit. Reduce input or concurrency and follow `Retry-After` when supplied.
-- **Legacy SSE unavailable**: use Streamable HTTP. SSE requires explicit operator opt-in and has bounded connection lifetimes.
+- **Legacy SSE unavailable**: use Streamable HTTP. SSE remains enabled by default. An operator may disable it or explicitly configure stream limits.
 - **403**: check project access, private-project key permissions, allowed domains, and usage limits. Do not assume every access error means the project is private.
 - **Empty or unhelpful answers**: the project may not have finished indexing. Check the project's sync status in the dashboard.
 

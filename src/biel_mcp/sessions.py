@@ -1,4 +1,4 @@
-"""Bounded, typed application state independent of SDK transport sessions."""
+"""Compatible application state with optional bounded admission and namespaces."""
 
 import base64
 import binascii
@@ -19,6 +19,7 @@ from .config import (
     MAX_METADATA_CHARS,
     MAX_PROJECT_SLUG_CHARS,
     PROJECT_SLUG_PATTERN,
+    SESSION_TIMEOUT,
     SessionLimits,
 )
 
@@ -62,7 +63,20 @@ def _record_size(record):
 
 
 class SessionStore(Protocol):
-    """Shared adapters must atomically enforce admission, updates and expiry."""
+    """Original shared-store contract; credential pairs are claimed atomically."""
+
+    async def get(self, session_id: str) -> dict[str, Any] | None: ...
+    async def set(self, session_id: str, session: dict[str, Any]) -> None: ...
+    async def delete(self, session_id: str) -> bool: ...
+    async def touch(self, session_id: str) -> None: ...
+    async def claim_chat_credentials(
+        self, session_id: str, chat_uuid: str, restore_token: str
+    ) -> tuple[str, str]: ...
+    async def purge_expired(self) -> None: ...
+
+
+class BoundedSessionStore(Protocol):
+    """Opt-in admission, update and expiry enforcement with typed namespaces."""
 
     bounded_admission_version: int
     limits: SessionLimits
@@ -81,12 +95,13 @@ class SessionStore(Protocol):
 
 
 class InMemorySessionStore:
-    """Single-process bounded storage with O(expired) indexed reclamation."""
-
-    bounded_admission_version = 1
+    """Original idle-expiring storage; explicit limits enable bounded protocol v1."""
 
     def __init__(self, *, limits: SessionLimits | None = None, clock=time.monotonic):
-        self.limits = limits or SessionLimits()
+        if limits is not None and not isinstance(limits, SessionLimits):
+            raise ValueError("limits must be a SessionLimits instance")
+        self.limits = limits
+        self.bounded_admission_version = 1 if limits is not None else None
         self._clock = clock
         self.sessions: dict[str, dict[str, Any]] = {}
         self._idle = OrderedDict()
@@ -113,23 +128,33 @@ class InMemorySessionStore:
         return record is not None
 
     def _purge(self):
+        if self.limits is None:
+            for key in list(self.sessions):
+                self._get(key)
+            return
         now = self._clock()
         for index in (self._idle, self._absolute):
             while index and next(iter(index.values())) <= now:
                 self._remove(next(iter(index)))
 
     def _get(self, key):
-        self._purge()
+        if self.limits is not None:
+            self._purge()
         record = self.sessions.get(key)
         if record is None:
             return None
         try:
             expired = (
-                key not in self._sizes
-                or (datetime.now() - record["last_active"]).total_seconds()
-                > self.limits.idle_timeout
-                or (datetime.now() - record["created_at"]).total_seconds()
-                > self.limits.max_lifetime
+                (datetime.now() - record["last_active"]).total_seconds()
+                > SESSION_TIMEOUT
+                if self.limits is None
+                else (
+                    key not in self._sizes
+                    or (datetime.now() - record["last_active"]).total_seconds()
+                    > self.limits.idle_timeout
+                    or (datetime.now() - record["created_at"]).total_seconds()
+                    > self.limits.max_lifetime
+                )
             )
         except (KeyError, TypeError):
             expired = True
@@ -139,9 +164,12 @@ class InMemorySessionStore:
         return record
 
     async def get(self, session_id):
-        return copy.deepcopy(self._get(session_id))
+        record = self._get(session_id)
+        return record if self.limits is None else copy.deepcopy(record)
 
     def _set_bounded(self, key, record):
+        if self.limits is None:
+            raise ValueError("Bounded admission requires explicit SessionLimits.")
         self._purge()
         size = _record_size(record)
         previous = self._get(key)
@@ -200,7 +228,9 @@ class InMemorySessionStore:
         return self._set_bounded(session_id, session)
 
     async def set(self, session_id, session):
-        if not self._set_bounded(session_id, session):
+        if self.limits is None:
+            self.sessions[session_id] = session
+        elif not self._set_bounded(session_id, session):
             raise SessionCapacityError("Session storage limit reached.")
 
     async def delete(self, session_id):
@@ -210,8 +240,9 @@ class InMemorySessionStore:
         record = self._get(session_id)
         if record is not None:
             record["last_active"] = datetime.now()
-            self._idle.pop(session_id, None)
-            self._idle[session_id] = self._clock() + self.limits.idle_timeout
+            if self.limits is not None:
+                self._idle.pop(session_id, None)
+                self._idle[session_id] = self._clock() + self.limits.idle_timeout
 
     async def update_client_info(self, session_id, name, version):
         record = self._get(session_id)
@@ -221,7 +252,9 @@ class InMemorySessionStore:
         ) == (name, version):
             return
         replacement = {**record, "client_name": name, "client_version": version}
-        if not self._set_bounded(session_id, replacement):
+        if self.limits is None:
+            self.sessions[session_id] = replacement
+        elif not self._set_bounded(session_id, replacement):
             raise SessionCapacityError("Session storage limit reached.")
 
     async def claim_chat_credentials(self, session_id, chat_uuid, restore_token):
@@ -238,7 +271,9 @@ class InMemorySessionStore:
                 previous_time is None or candidate_time > previous_time
             ):
                 replacement["restore_token"] = restore_token
-        if not self._set_bounded(session_id, replacement):
+        if self.limits is None:
+            self.sessions[session_id] = replacement
+        elif not self._set_bounded(session_id, replacement):
             raise SessionCapacityError("Session storage limit reached.")
         return replacement["chat_uuid"], replacement["restore_token"]
 
@@ -247,32 +282,41 @@ class InMemorySessionStore:
 
 
 class SessionManager:
-    """Expose opaque IDs over schema-checked, namespaced bounded records."""
+    """Preserve legacy store contracts and accept explicit bounded adapters."""
 
-    def __init__(self, *, store: SessionStore | None = None, kind="conversation"):
+    def __init__(
+        self,
+        *,
+        store: SessionStore | BoundedSessionStore | None = None,
+        kind="conversation",
+    ):
         if kind not in RECORD_KINDS:
             raise ValueError("Unknown application state kind")
         self.kind = kind
         self._store = store if store is not None else InMemorySessionStore()
-        if (
-            getattr(self._store, "bounded_admission_version", None) != 1
-            or not isinstance(getattr(self._store, "limits", None), SessionLimits)
-            or any(
-                not callable(getattr(self._store, name, None))
-                for name in (
-                    "get",
-                    "set_bounded",
-                    "delete",
-                    "touch",
-                    "update_client_info",
-                    "claim_chat_credentials",
-                    "purge_expired",
+        version = getattr(self._store, "bounded_admission_version", None)
+        self._bounded = version is not None
+        methods = ("get", "delete", "touch", "claim_chat_credentials", "purge_expired")
+        if self._bounded:
+            if (
+                type(version) is not int
+                or version != 1
+                or not isinstance(getattr(self._store, "limits", None), SessionLimits)
+            ):
+                raise ValueError(
+                    "Session stores require bounded admission protocol v1."
                 )
-            )
-        ):
-            raise ValueError("Session stores require bounded admission protocol v1.")
+            methods += ("set_bounded", "update_client_info")
+            message = "Session stores require bounded admission protocol v1."
+        else:
+            methods += ("set",)
+            message = "Session stores require the original shared-storage protocol."
+        if any(not callable(getattr(self._store, name, None)) for name in methods):
+            raise ValueError(message)
 
     def storage_key(self, session_id):
+        if not self._bounded:
+            return session_id
         return f"biel-mcp:{self.kind}:v{SCHEMA_VERSION}:{session_id}"
 
     @staticmethod
@@ -307,15 +351,13 @@ class SessionManager:
             "source_id": source_id,
         }
         if (
-            any(
-                not isinstance(value, str) or len(value) > 8192
-                for value in values.values()
-            )
+            any(not isinstance(value, str) for value in values.values())
             or not project_slug
         ):
             raise SessionCapacityError("Session fields exceed storage limits.")
-        if (
-            len(project_slug) > MAX_PROJECT_SLUG_CHARS
+        if self._bounded and (
+            any(len(value) > 8192 for value in values.values())
+            or len(project_slug) > MAX_PROJECT_SLUG_CHARS
             or not PROJECT_SLUG_PATTERN.fullmatch(project_slug)
             or len(api_key) > MAX_API_KEY_CHARS
             or len(base_url) > MAX_DOMAIN_CHARS
@@ -324,7 +366,7 @@ class SessionManager:
             or len(source_id) > 128
         ):
             raise SessionCapacityError("Session fields exceed storage limits.")
-        if (
+        if self._bounded and (
             len(client_name) > CLIENT_IDENTITY_MAX_LENGTH
             or len(client_version) > CLIENT_IDENTITY_MAX_LENGTH
         ):
@@ -334,15 +376,18 @@ class SessionManager:
         record = {
             **values,
             "id": identifier,
-            "record_kind": self.kind,
-            "schema_version": SCHEMA_VERSION,
             "chat_uuid": "",
             "restore_token": "",
             "created_at": now,
             "last_active": now,
         }
-        if not await self._store.set_bounded(self.storage_key(identifier), record):
-            raise SessionCapacityError("Session storage limit reached.")
+        if self._bounded:
+            record.update(record_kind=self.kind, schema_version=SCHEMA_VERSION)
+            if not await self._store.set_bounded(self.storage_key(identifier), record):
+                raise SessionCapacityError("Session storage limit reached.")
+        else:
+            record.pop("source_id")
+            await self._store.set(identifier, record)
         logger.info(
             "MCP application state created", extra={"event": "mcp.session_created"}
         )
@@ -352,9 +397,12 @@ class SessionManager:
         if not self._valid_id(session_id):
             return None
         record = await self._store.get(self.storage_key(session_id))
+        if not isinstance(record, dict) or record.get("id", session_id) != session_id:
+            return None
         if (
-            record is None
-            or record.get("id") != session_id
+            self._bounded or "record_kind" in record or "schema_version" in record
+        ) and (
+            record.get("id") != session_id
             or record.get("record_kind") != self.kind
             or type(record.get("schema_version")) is not int
             or record.get("schema_version") != SCHEMA_VERSION
@@ -366,18 +414,32 @@ class SessionManager:
         if not client_name:
             return
         if not all(
-            isinstance(value, str) and len(value) <= CLIENT_IDENTITY_MAX_LENGTH
+            isinstance(value, str)
+            and (not self._bounded or len(value) <= CLIENT_IDENTITY_MAX_LENGTH)
             for value in (client_name, client_version)
         ):
             raise SessionCapacityError("Client identity exceeds storage limits.")
-        if await self._record(session_id) is not None:
+        record = await self._record(session_id)
+        if record is None:
+            return
+        if self._bounded:
             await self._store.update_client_info(
                 self.storage_key(session_id), client_name, client_version
             )
+        elif (record.get("client_name"), record.get("client_version")) != (
+            client_name,
+            client_version,
+        ):
+            replacement = {
+                **record,
+                "client_name": client_name,
+                "client_version": client_version,
+            }
+            await self._store.set(session_id, replacement)
 
     async def record_chat_credentials(self, session_id, chat_uuid, restore_token):
         if not all(
-            isinstance(value, str) and len(value) <= 8192
+            isinstance(value, str) and (not self._bounded or len(value) <= 8192)
             for value in (chat_uuid, restore_token)
         ):
             raise SessionCapacityError("Chat credentials exceed storage limits.")

@@ -26,7 +26,7 @@ KEEPALIVE_INTERVAL = 30
 PROJECT_SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 CLIENT_IDENTITY_MAX_LENGTH = 128
 
-# Standalone process budgets; shared stores must enforce the same limits atomically.
+# Optional process budgets; bounded shared stores enforce these atomically.
 
 
 @dataclass(frozen=True)

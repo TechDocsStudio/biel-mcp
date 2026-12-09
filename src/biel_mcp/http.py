@@ -26,12 +26,11 @@ from .api import (
 from .config import DEFAULT_BASE_URL, SERVER_NAME, SERVER_VERSION
 from .context import RequestContext, current_request
 from .http_security import (
-    DEFAULT_ALLOWED_HOSTS,
     HTTPIngressMiddleware,
     HTTPResourceLimits,
     validate_transport_allowlists,
 )
-from .sessions import InMemorySessionStore, SessionCapacityError, SessionManager
+from .sessions import SessionCapacityError, SessionManager
 from .tools import create_server
 
 ENDPOINT = re.compile(r"(?:/mcp/([A-Za-z0-9_-]+)|/v2/([A-Za-z0-9_-]+)/mcp)")
@@ -46,8 +45,8 @@ def session_error(message="Session unavailable. Initialize a new connection."):
     )
 
 
-def request_api_key(request, *, allow_legacy_query_api_key=False):
-    """Credentials use one explicit header; legacy query transport is opt-in."""
+def request_api_key(request, *, allow_legacy_query_api_key=True):
+    """Accept the existing query credential and an additive Api-Key header."""
     query = request.query_params.getlist("api_key")
     authorization = request.headers.getlist("authorization")
     if len(authorization) > 1 or len(query) > 1:
@@ -83,7 +82,7 @@ class MCPHTTPBoundary:
         self.rpc_peers = {}
 
     async def limit_rpc(self, ctx, call_next):
-        if ctx.method != "tools/call":
+        if ctx.method != "tools/call" or self.owner.state.http_limits is None:
             return await call_next(ctx)
         context = current_request.get()
         scope = ctx.request.scope if ctx.request is not None else {}
@@ -166,10 +165,17 @@ class MCPHTTPBoundary:
             )
         except ValueError as error:
             return await JSONResponse({"error": str(error)}, 400)(scope, receive, send)
+        credentials_present = bool(
+            request.headers.getlist("authorization")
+            or request.query_params.getlist("api_key")
+        )
         if self.sse_app is not None and path == "/messages/":
             context = self.sse_connections.get(request.query_params.get("session_id"))
-            if context is None or not hmac.compare_digest(
-                context.defaults.get("api_key", ""), api_key
+            if context is None or (
+                (credentials_present or self.owner.state.require_session_api_key)
+                and not hmac.compare_digest(
+                    context.defaults.get("api_key", ""), api_key
+                )
             ):
                 return await session_error()(scope, receive, send)
             if context is not None:
@@ -242,7 +248,10 @@ class MCPHTTPBoundary:
             if (
                 session is None
                 or session.get("project_slug") != project_slug
-                or not hmac.compare_digest(session.get("api_key", ""), api_key)
+                or (
+                    (credentials_present or state.require_session_api_key)
+                    and not hmac.compare_digest(session.get("api_key", ""), api_key)
+                )
                 or normalize_base_url(session.get("base_url", "")) != base_url
             ):
                 return await session_error()(scope, receive, send)
@@ -348,22 +357,19 @@ def create_app(
     api_base_url=DEFAULT_BASE_URL,
     allowed_base_urls=None,
     client=None,
-    enable_sse=False,
+    enable_sse=True,
     allowed_hosts=None,
-    allowed_origins=(),
-    http_limits=None,
-    allow_legacy_query_api_key=False,
+    allowed_origins=None,
+    http_limits: HTTPResourceLimits | None = None,
+    allow_legacy_query_api_key=True,
+    require_session_api_key=False,
 ):
     """Create an independent app; the ASGI host must run its lifespan."""
-    hosts, origins = validate_transport_allowlists(
-        DEFAULT_ALLOWED_HOSTS if allowed_hosts is None else allowed_hosts,
-        allowed_origins,
-    )
-    limits = http_limits or HTTPResourceLimits()
-    if store is None and conversation_store is None:
-        store = conversation_store = InMemorySessionStore()
+    hosts, origins = validate_transport_allowlists(allowed_hosts, allowed_origins)
+    limits = http_limits
     app = Starlette()
     app.state.allow_legacy_query_api_key = allow_legacy_query_api_key
+    app.state.require_session_api_key = require_session_api_key
     app.state.http_limits = limits
     app.state.session_manager = SessionManager(store=store, kind="transport")
     app.state.conversation_manager = SessionManager(
@@ -380,25 +386,19 @@ def create_app(
     server = create_server(
         client=client, middleware=[boundary.limit_rpc, boundary.initialize]
     )
-    security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=list(
-            dict.fromkeys(
-                [*hosts, *(host[:-2] for host in hosts if host.endswith(":*"))]
-            )
-        ),
-        allowed_origins=list(origins),
-    )
+    # Hosting retains Host/Origin ownership unless explicit allowlists are supplied.
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    body_limits = {"max_request_body_size": limits.max_body_bytes} if limits else {}
     boundary.http_app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,
-        max_request_body_size=limits.max_body_bytes,
+        **body_limits,
         transport_security=security,
     )
     if enable_sse:
         sse_server = create_server(client=client, middleware=[boundary.limit_rpc])
         boundary.sse_app = sse_server.sse_app(
-            transport_security=security, max_request_body_size=limits.max_body_bytes
+            transport_security=security, **body_limits
         )
         app.state.sse_server = sse_server
     app.state.mcp_server = server
@@ -427,18 +427,10 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(origins),
+        allow_origins=list(origins) if origins is not None else ["*"],
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=[
-            "Authorization",
-            "Content-Type",
-            "Mcp-Protocol-Version",
-            "Mcp-Session-Id",
-            "Mcp-Method",
-            "Mcp-Name",
-            "Last-Event-ID",
-        ],
+        allow_headers=["*"],
         expose_headers=["Mcp-Session-Id"],
     )
     app.add_middleware(

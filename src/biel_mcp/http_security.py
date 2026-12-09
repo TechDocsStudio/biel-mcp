@@ -55,10 +55,11 @@ def _authority_matches(authority, allowed):
 
 
 def validate_transport_allowlists(hosts, origins):
-    hosts, origins = tuple(hosts), tuple(origins)
-    if not hosts:
+    hosts = tuple(hosts) if hosts is not None else None
+    origins = tuple(origins) if origins is not None else None
+    if hosts is not None and not hosts:
         raise ValueError("At least one explicit MCP Host is required")
-    for host in hosts:
+    for host in hosts or ():
         if (
             not host
             or any(char in host for char in "/@?#\\\r\n ")
@@ -67,7 +68,7 @@ def validate_transport_allowlists(hosts, origins):
             raise ValueError(
                 "MCP Hosts must be explicit authorities, optionally ending in :*"
             )
-    for origin in origins:
+    for origin in origins or ():
         parsed = urlsplit(origin.removesuffix(":*"))
         if (
             parsed.scheme not in {"http", "https"}
@@ -80,8 +81,9 @@ def validate_transport_allowlists(hosts, origins):
             or "*" in origin
         ):
             raise ValueError("MCP Origins must be explicit HTTP(S) origins")
-    return tuple(host.lower() for host in hosts), tuple(
-        origin.lower() for origin in origins
+    return (
+        tuple(host.lower() for host in hosts) if hosts is not None else None,
+        tuple(origin.lower() for origin in origins) if origins is not None else None,
     )
 
 
@@ -150,17 +152,25 @@ class HTTPIngressMiddleware:
         request = Request(scope)
         hosts = request.headers.getlist("host")
         origins = request.headers.getlist("origin")
-        if len(hosts) != 1 or not _authority_matches(hosts[0].lower(), self.hosts):
+        if self.hosts is not None and (
+            len(hosts) != 1 or not _authority_matches(hosts[0].lower(), self.hosts)
+        ):
             return await JSONResponse({"error": "Invalid MCP Host"}, 421)(
                 scope, receive, send
             )
-        if origins and (
-            len(origins) != 1
-            or not _authority_matches(origins[0].lower(), self.origins)
+        if (
+            self.origins is not None
+            and origins
+            and (
+                len(origins) != 1
+                or not _authority_matches(origins[0].lower(), self.origins)
+            )
         ):
             return await JSONResponse({"error": "MCP Origin is not allowed"}, 403)(
                 scope, receive, send
             )
+        if self.limits is None:
+            return await self.app(scope, receive, send)
         peer = str((scope.get("client") or ("unknown", 0))[0])
         path = scope["path"]
         root = scope.get("root_path", "").rstrip("/")

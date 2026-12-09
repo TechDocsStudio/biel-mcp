@@ -179,6 +179,75 @@ class HTTPTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_default_hosted_app_preserves_query_keys_and_session_only_continuation(
+        self,
+    ):
+        app = create_app(client=self.upstream)
+        await self.stack.enter_async_context(LifespanManager(app))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, root_path="/bridge"),
+            base_url="https://hosted.example",
+            headers={**HEADERS, "Origin": "https://customer.example"},
+        ) as client:
+            initialized = await client.post(
+                "/bridge/v2/docs/mcp?api_key=private-key", json=initialize()
+            )
+            self.assertEqual(initialized.status_code, 200, initialized.text)
+            self.assertEqual(initialized.headers["Access-Control-Allow-Origin"], "*")
+            headers = {"MCP-Session-Id": initialized.headers["MCP-Session-Id"]}
+            response = await client.post(
+                "/bridge/v2/docs/mcp", json=call(message="first"), headers=headers
+            )
+            self.assertFalse(response.json()["result"]["isError"], response.text)
+            response = await client.post(
+                "/bridge/v2/docs/mcp", json=call(message="next"), headers=headers
+            )
+            self.assertFalse(response.json()["result"]["isError"], response.text)
+            self.assertEqual(
+                self.backend.requests[-1].headers["Authorization"],
+                "Api-Key private-key",
+            )
+            self.assertEqual(
+                json.loads(self.backend.requests[-1].content)["chat_uuid"],
+                "backend-chat-1",
+            )
+            self.assertEqual(
+                self.backend.requests[-1].headers["X-Chat-Restore-Token"],
+                "secret-restore-backend-chat-1",
+            )
+            count = len(self.backend.requests)
+            for path, credential in (
+                ("/bridge/v2/other/mcp", None),
+                ("/bridge/v2/docs/mcp?api_key=other-key", None),
+                ("/bridge/v2/docs/mcp?api_key=", None),
+                ("/bridge/v2/docs/mcp", "Api-Key other-key"),
+            ):
+                request_headers = {**headers}
+                if credential:
+                    request_headers["Authorization"] = credential
+                denied = await client.post(
+                    path, json=call(message="bad"), headers=request_headers
+                )
+                self.assertEqual(denied.status_code, 404, denied.text)
+            self.assertEqual(len(self.backend.requests), count)
+            self.assertEqual(
+                (
+                    await client.delete("/bridge/v2/docs/mcp", headers=headers)
+                ).status_code,
+                200,
+            )
+        self.assertIsNone(app.state.http_limits)
+        self.assertTrue(hasattr(app.state, "sse_server"))
+
+    async def test_default_app_retains_sdk_body_allowance(self):
+        app = create_app(client=self.upstream)
+        await self.stack.enter_async_context(LifespanManager(app))
+        client = await self.http(app)
+        body = initialize()
+        body["params"]["_meta"] = {"padding": "x" * (1024 * 1024)}
+        response = await client.post("/mcp/docs", json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+
     async def test_real_sdk_client_discovers_and_calls_all_three_tools_on_both_aliases(
         self,
     ):
@@ -589,9 +658,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
         listener.listen()
         listener.setblocking(False)
         port = listener.getsockname()[1]
-        application = create_app(
-            client=self.upstream, enable_sse=True, allow_legacy_query_api_key=True
-        )
+        application = create_app(client=self.upstream)
         server = uvicorn.Server(
             uvicorn.Config(application, log_level="error", lifespan="on")
         )
@@ -607,7 +674,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
             self.assertTrue(server.started)
             url = f"http://127.0.0.1:{port}/sse?project_slug=docs&api_key=sse-key&domain=https%3A%2F%2Fdocs.example.com&metadata=sse-docs"
             async with Client(
-                sse_client(url, headers={"Authorization": "Api-Key sse-key"}),
+                sse_client(url),
                 mode="legacy",
                 client_info=Implementation(name="sse-client", version="1"),
             ) as client:

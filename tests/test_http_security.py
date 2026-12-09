@@ -84,6 +84,21 @@ class IngressTests(IsolatedAsyncioTestCase):
             allowed_origins=[],
         )
 
+    async def test_default_policy_delegates_streams_without_new_deadlines_or_admission(
+        self,
+    ):
+        async def downstream(scope, receive, send):
+            await Response(status_code=204)(scope, receive, send)
+
+        guard = HTTPIngressMiddleware(
+            downstream, limits=None, allowed_hosts=None, allowed_origins=None
+        )
+        with patch("biel_mcp.http_security.asyncio", SimpleNamespace()):
+            messages = await invoke(guard, request=scope(path="/sse", method="GET"))
+        self.assertEqual(messages[0]["status"], 204)
+        self.assertEqual(guard.active, 0)
+        self.assertEqual(guard.rates, {})
+
     async def test_declared_oversize_never_reads_or_dispatches(self):
         guard = self.guard(max_body_bytes=8)
 
@@ -243,6 +258,10 @@ class SDKPolicyTests(IsolatedAsyncioTestCase):
             conversation_store=self.store,
             allowed_hosts=["mcp.test"],
             allowed_origins=["https://docs.test"],
+            enable_sse=False,
+            allow_legacy_query_api_key=False,
+            require_session_api_key=True,
+            http_limits=HTTPResourceLimits(),
         )
         await self.stack.enter_async_context(LifespanManager(self.app))
         self.client = await self.stack.enter_async_context(
@@ -397,7 +416,7 @@ class ConfigurationTests(TestCase):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 create_app(**settings)
 
-    def test_standalone_listener_defaults_to_loopback_without_implicit_proxy_trust(
+    def test_standalone_listener_preserves_existing_defaults(
         self,
     ):
         with (
@@ -407,6 +426,30 @@ class ConfigurationTests(TestCase):
             from biel_mcp.server import main
 
             main()
+        self.assertEqual(run.call_args.kwargs["host"], "0.0.0.0")
+        self.assertTrue(run.call_args.kwargs["proxy_headers"])
+        self.assertFalse(run.call_args.kwargs["access_log"])
+
+    def test_standalone_hardening_can_be_selected_explicitly(self):
+        environment = {
+            "BIEL_MCP_HOST": "127.0.0.1",
+            "BIEL_MCP_ALLOWED_HOSTS": "mcp.example",
+            "BIEL_MCP_ALLOWED_ORIGINS": "https://docs.example",
+            "BIEL_MCP_ENABLE_SSE": "false",
+            "BIEL_MCP_ALLOW_LEGACY_QUERY_API_KEY": "false",
+            "BIEL_MCP_REQUIRE_SESSION_API_KEY": "true",
+            "BIEL_MCP_PROXY_HEADERS": "false",
+        }
+        with (
+            patch.dict("os.environ", environment, clear=True),
+            patch("biel_mcp.server.uvicorn.run") as run,
+        ):
+            from biel_mcp.server import main
+
+            main()
+        application = run.call_args.args[0]
         self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")
         self.assertFalse(run.call_args.kwargs["proxy_headers"])
-        self.assertFalse(run.call_args.kwargs["access_log"])
+        self.assertFalse(application.state.allow_legacy_query_api_key)
+        self.assertTrue(application.state.require_session_api_key)
+        self.assertFalse(hasattr(application.state, "sse_server"))

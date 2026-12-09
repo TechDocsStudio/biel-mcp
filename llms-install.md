@@ -47,9 +47,17 @@ For clients without native Streamable HTTP support, use mcp-remote:
 }
 ```
 
-For private projects, append a URL-encoded API key with `search` permission for retrieval and `chats_create` for generated answers: `https://app.biel.ai/mcp/PROJECT_SLUG?api_key=API_KEY`.
+For private projects on a server running this package revision, configure the native HTTP client's private headers with an API key:
 
-Keep URLs containing keys in private client configuration. Do not put them in shared files, public listings, or widget markup. Authorization headers and OAuth login do not replace Biel.ai’s `api_key` query parameter.
+```json
+{
+  "Authorization": "Api-Key YOUR_API_KEY"
+}
+```
+
+The key needs `search` permission for retrieval and `chats_create` for generated answers. Keep the same key when continuing a conversation. Do not append the key to the endpoint URL or put it in shared files, public listings, or widget markup. Client configuration formats differ, so use the client's documented header settings. Prefer native HTTP support for authenticated connections.
+
+Existing URL-key endpoints remain supported by default. Do not silently rewrite a working hosted configuration. Operators can disable query keys after coordinating a header-authentication migration. Existing sessions can continue using their session identifier without repeating the key unless the operator explicitly requires it.
 
 ## Verify the installation
 
@@ -77,7 +85,10 @@ Keep conversation IDs in the current user's conversation. Search and document re
 ## Troubleshooting
 
 - **404**: verify the endpoint and project slug. If an existing session has expired, reconnect.
-- **Connection refused**: check that the client can reach the endpoint host.
+- **Connection refused**: check that the client can reach the endpoint host. Self-hosted servers retain their existing listener defaults.
+- **421 or an Origin rejection**: ask the self-hosted operator to configure the actual Host name and browser Origin in the allowlists. Explicit allowlists are optional and must match the deployment.
+- **429 or 413**: the server rejected an admission, session or input-size limit. Reduce input or concurrency and follow `Retry-After` when supplied.
+- **Legacy SSE unavailable**: use Streamable HTTP. SSE remains enabled by default. An operator may disable it or explicitly configure stream limits.
 - **403**: check project access, private-project key permissions, allowed domains, and usage limits. Do not assume every access error means the project is private.
 - **Empty or unhelpful answers**: the project may not have finished indexing. Check the project's sync status in the dashboard.
 

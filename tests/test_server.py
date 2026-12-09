@@ -1,8 +1,8 @@
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 from typing import ClassVar
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
@@ -39,24 +39,20 @@ class RecordingClient:
 
     calls: ClassVar[list[dict]] = []
 
-    async def post(self, url, json=None, headers=None):
-        type(self).calls.append({"url": url, "json": json, "headers": headers})
-        return SimpleNamespace(
-            status_code=200,
-            headers={},
-            json=lambda: {
+    @asynccontextmanager
+    async def stream(
+        self, method, url, *, json=None, params=None, headers=None, **kwargs
+    ):
+        if method == "POST":
+            type(self).calls.append({"url": url, "json": json, "headers": headers})
+            data = {
                 "chat_uuid": "chat-1",
                 "restore_token": "restore-1",
                 "ai_message": {"message": "an answer", "sources": []},
-            },
-        )
-
-    async def get(self, url, params=None, headers=None):
-        type(self).calls.append({"url": url, "params": params, "headers": headers})
-        return SimpleNamespace(
-            status_code=200,
-            headers={},
-            json=lambda: {
+            }
+        else:
+            type(self).calls.append({"url": url, "params": params, "headers": headers})
+            data = {
                 "results": [
                     {
                         "title": "Setup",
@@ -64,8 +60,8 @@ class RecordingClient:
                         "fragment": "Install the SDK.",
                     }
                 ]
-            },
-        )
+            }
+        yield httpx.Response(200, json=data)
 
 
 class ConfigurationTest(TestCase):
@@ -188,8 +184,8 @@ class SessionManagerTest(IsolatedAsyncioTestCase):
         store = InMemorySessionStore()
         sessions = SessionManager(store=store)
         session_id = await sessions.create_session(project_slug="docs")
-        store.sessions[session_id]["last_active"] = datetime.now() - timedelta(
-            seconds=API_READ_TIMEOUT_SECONDS - 1
+        store.sessions[sessions.storage_key(session_id)]["last_active"] = (
+            datetime.now() - timedelta(seconds=API_READ_TIMEOUT_SECONDS - 1)
         )
 
         await sessions.cleanup_expired_sessions()

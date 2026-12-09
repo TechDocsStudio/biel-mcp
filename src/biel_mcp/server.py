@@ -111,24 +111,54 @@ class MCPLogFormatter(logging.Formatter):
 
 
 def main() -> None:
-    """Run one standalone process with Streamable HTTP and legacy SSE."""
+    """Run one standalone process with compatible transports by default."""
     handler = logging.StreamHandler()
     handler.setFormatter(MCPLogFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
-    app.state.api_base_url = normalize_base_url(
-        os.environ.get("BIEL_BASE_URL", DEFAULT_BASE_URL)
-    )
-    app.state.allowed_base_urls = frozenset(
-        normalize_base_url(url)
-        for url in os.environ.get(
-            "BIEL_ALLOWED_BASE_URLS", app.state.api_base_url
-        ).split(",")
-        if url.strip()
+    base_url = normalize_base_url(os.environ.get("BIEL_BASE_URL", DEFAULT_BASE_URL))
+    host = os.environ.get("BIEL_MCP_HOST", "0.0.0.0")
+
+    def flag(name, default="false"):
+        value = os.environ.get(name, default).strip().lower()
+        if value not in {"true", "false", "1", "0"}:
+            raise ValueError(f"{name} must be true or false")
+        return value in {"true", "1"}
+
+    def values(name, default):
+        return [
+            value.strip()
+            for value in os.environ.get(name, default).split(",")
+            if value.strip()
+        ]
+
+    standalone = create_app(
+        api_base_url=base_url,
+        allowed_base_urls=values("BIEL_ALLOWED_BASE_URLS", base_url),
+        allowed_hosts=(
+            values("BIEL_MCP_ALLOWED_HOSTS", "")
+            if "BIEL_MCP_ALLOWED_HOSTS" in os.environ
+            else None
+        ),
+        allowed_origins=(
+            values("BIEL_MCP_ALLOWED_ORIGINS", "")
+            if "BIEL_MCP_ALLOWED_ORIGINS" in os.environ
+            else None
+        ),
+        enable_sse=flag("BIEL_MCP_ENABLE_SSE", "true"),
+        allow_legacy_query_api_key=flag("BIEL_MCP_ALLOW_LEGACY_QUERY_API_KEY", "true"),
+        require_session_api_key=flag("BIEL_MCP_REQUIRE_SESSION_API_KEY"),
     )
     logger.info("Starting %s v%s on port %s", SERVER_NAME, SERVER_VERSION, DEFAULT_PORT)
-    uvicorn.run(app, host="0.0.0.0", port=DEFAULT_PORT, workers=1, access_log=False)
+    uvicorn.run(
+        standalone,
+        host=host,
+        port=DEFAULT_PORT,
+        workers=1,
+        access_log=False,
+        proxy_headers=flag("BIEL_MCP_PROXY_HEADERS", "true"),
+    )
 
 
 if __name__ == "__main__":

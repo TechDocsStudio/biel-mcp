@@ -6,6 +6,7 @@ import socket
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from unittest import IsolatedAsyncioTestCase
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import httpx2
@@ -121,6 +122,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
             store=self.sessions,
             conversation_store=self.conversations,
             client=self.upstream,
+            allowed_hosts=["testserver", "127.0.0.1:*"],
+            allowed_origins=["https://docs.example.com"],
+            allow_legacy_query_api_key=True,
             **kwargs,
         )
         await self.stack.enter_async_context(LifespanManager(app))
@@ -137,10 +141,12 @@ class HTTPTest(IsolatedAsyncioTestCase):
 
     async def established(self, path="/mcp/docs?api_key=private-key", client=None):
         client = client or self.client
-        initialized = await client.post(path, json=initialize())
+        key = parse_qs(urlsplit(path).query).get("api_key", ["private-key"])[0]
+        authorization = {"Authorization": f"Api-Key {key}"}
+        initialized = await client.post(path, json=initialize(), headers=authorization)
         self.assertEqual(initialized.status_code, 200, initialized.text)
         identifier = initialized.headers["MCP-Session-Id"]
-        headers = {"MCP-Session-Id": identifier}
+        headers = {"MCP-Session-Id": identifier, **authorization}
         response = await client.post(
             path,
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -166,10 +172,81 @@ class HTTPTest(IsolatedAsyncioTestCase):
             json=body,
             headers={
                 "MCP-Protocol-Version": "2026-07-28",
+                "Authorization": "Api-Key "
+                + parse_qs(urlsplit(path).query).get("api_key", ["private-key"])[0],
                 "Mcp-Method": body["method"],
                 "Mcp-Name": body["params"].get("name", ""),
             },
         )
+
+    async def test_default_hosted_app_preserves_query_keys_and_session_only_continuation(
+        self,
+    ):
+        app = create_app(client=self.upstream)
+        await self.stack.enter_async_context(LifespanManager(app))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, root_path="/bridge"),
+            base_url="https://hosted.example",
+            headers={**HEADERS, "Origin": "https://customer.example"},
+        ) as client:
+            initialized = await client.post(
+                "/bridge/v2/docs/mcp?api_key=private-key", json=initialize()
+            )
+            self.assertEqual(initialized.status_code, 200, initialized.text)
+            self.assertEqual(initialized.headers["Access-Control-Allow-Origin"], "*")
+            headers = {"MCP-Session-Id": initialized.headers["MCP-Session-Id"]}
+            response = await client.post(
+                "/bridge/v2/docs/mcp", json=call(message="first"), headers=headers
+            )
+            self.assertFalse(response.json()["result"]["isError"], response.text)
+            response = await client.post(
+                "/bridge/v2/docs/mcp", json=call(message="next"), headers=headers
+            )
+            self.assertFalse(response.json()["result"]["isError"], response.text)
+            self.assertEqual(
+                self.backend.requests[-1].headers["Authorization"],
+                "Api-Key private-key",
+            )
+            self.assertEqual(
+                json.loads(self.backend.requests[-1].content)["chat_uuid"],
+                "backend-chat-1",
+            )
+            self.assertEqual(
+                self.backend.requests[-1].headers["X-Chat-Restore-Token"],
+                "secret-restore-backend-chat-1",
+            )
+            count = len(self.backend.requests)
+            for path, credential in (
+                ("/bridge/v2/other/mcp", None),
+                ("/bridge/v2/docs/mcp?api_key=other-key", None),
+                ("/bridge/v2/docs/mcp?api_key=", None),
+                ("/bridge/v2/docs/mcp", "Api-Key other-key"),
+            ):
+                request_headers = {**headers}
+                if credential:
+                    request_headers["Authorization"] = credential
+                denied = await client.post(
+                    path, json=call(message="bad"), headers=request_headers
+                )
+                self.assertEqual(denied.status_code, 404, denied.text)
+            self.assertEqual(len(self.backend.requests), count)
+            self.assertEqual(
+                (
+                    await client.delete("/bridge/v2/docs/mcp", headers=headers)
+                ).status_code,
+                200,
+            )
+        self.assertIsNone(app.state.http_limits)
+        self.assertTrue(hasattr(app.state, "sse_server"))
+
+    async def test_default_app_retains_sdk_body_allowance(self):
+        app = create_app(client=self.upstream)
+        await self.stack.enter_async_context(LifespanManager(app))
+        client = await self.http(app)
+        body = initialize()
+        body["params"]["_meta"] = {"padding": "x" * (1024 * 1024)}
+        response = await client.post("/mcp/docs", json=body)
+        self.assertEqual(response.status_code, 200, response.text)
 
     async def test_real_sdk_client_discovers_and_calls_all_three_tools_on_both_aliases(
         self,
@@ -257,7 +334,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
         other = await self.http(await self.new_app())
         path = "/mcp/docs?api_key=private-key&domain=https%3A%2F%2Fdocs.example.com&metadata=docs-mcp"
         identifier, headers = await self.established(path)
-        self.sessions.sessions[identifier]["mcp_transport"] = "sse"
+        self.sessions.sessions[self.app.state.session_manager.storage_key(identifier)][
+            "mcp_transport"
+        ] = "sse"
         first = await self.client.post(
             path, json=call(message="first"), headers=headers
         )
@@ -286,7 +365,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
             "backend-chat-1",
         )
 
-    async def test_pre_refactor_session_records_work_without_reinitialization(self):
+    async def test_typed_session_resumes_with_the_matching_authorization_header(self):
         identifier = await self.app.state.session_manager.create_session(
             project_slug="docs",
             api_key="private-key",
@@ -299,7 +378,10 @@ class HTTPTest(IsolatedAsyncioTestCase):
         response = await self.client.post(
             "/mcp/docs",
             json=call(message="next"),
-            headers={"MCP-Session-Id": identifier},
+            headers={
+                "MCP-Session-Id": identifier,
+                "Authorization": "Api-Key private-key",
+            },
         )
         self.assertFalse(response.json()["result"]["isError"])
         self.assertEqual(
@@ -331,9 +413,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
             404,
         )
         identifier, headers = await self.established()
-        self.sessions.sessions[identifier]["last_active"] = datetime.now() - timedelta(
-            seconds=SESSION_TIMEOUT + 1
-        )
+        self.sessions.sessions[self.app.state.session_manager.storage_key(identifier)][
+            "last_active"
+        ] = datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
         self.assertEqual(
             (
                 await other.post(
@@ -400,9 +482,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
         )
         self.assertTrue(result.json()["result"]["isError"])
         self.assertEqual(len(self.backend.requests), count)
-        self.conversations.sessions[identifier]["last_active"] = (
-            datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
-        )
+        self.conversations.sessions[
+            self.app.state.conversation_manager.storage_key(identifier)
+        ]["last_active"] = datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
         expired = await self.modern(call(message="expired", conversation_id=identifier))
         self.assertTrue(expired.json()["result"]["isError"])
 
@@ -516,6 +598,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
                 (b"host", b"testserver"),
                 (b"accept", b"text/event-stream"),
                 (b"mcp-session-id", headers["MCP-Session-Id"].encode()),
+                (b"authorization", b"Api-Key private-key"),
                 (b"mcp-protocol-version", b"2025-11-25"),
             ],
         }
@@ -531,7 +614,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
             json=initialize(),
             headers={"Origin": "https://docs.example.com"},
         )
-        self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(
+            response.headers["Access-Control-Allow-Origin"], "https://docs.example.com"
+        )
         self.assertIn(
             "Mcp-Session-Id", response.headers["Access-Control-Expose-Headers"]
         )

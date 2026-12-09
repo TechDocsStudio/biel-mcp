@@ -40,7 +40,7 @@ Use biel_search to find our API authentication instructions. Read relevant
 results with biel_get_document and explain the required headers with source links.
 ```
 
-Check the retrieved text and citations against the documentation. MCP serves indexed content; refresh sources in Biel.ai after documentation changes and search again for current document IDs.
+Check the retrieved text and citations against the documentation. MCP serves indexed content. Refresh sources in Biel.ai after documentation changes and search again for current document IDs.
 
 ## Choose generated answers or search
 
@@ -86,15 +86,15 @@ Conversation state expires after 15 minutes of inactivity with the default timeo
 
 ## Troubleshooting
 
-Public projects do not need an API key. Private projects require an `api_key` query parameter with `search` permission for retrieval and `chats_create` for generated answers.
+Public projects do not need an API key. Private projects need a key with `search` permission for retrieval and `chats_create` for generated answers. Native HTTP clients can send `Authorization: Api-Key YOUR_API_KEY` in their private header settings. Existing `api_key` query parameters remain accepted by default. Keep keys out of shared configuration and logs.
 
-A `domain` query parameter is needed when allowed domains are configured. See [connection parameters](https://docs.biel.ai/integrations/mcp-server#configuration-parameters) before connecting a private or domain-restricted project. Treat a URL containing a key as a credential and keep it out of shared configuration.
+Use the endpoint supplied by the hosted installation. A `domain` query parameter is needed when allowed domains are configured. See [connection parameters](https://docs.biel.ai/integrations/mcp-server#configuration-parameters). This package change does not upgrade a hosted service.
 
 ## Self-hosting (optional)
 
 Use Python 3.10 or later. The server uses `MCPServer` from the official Python MCP SDK 2.3.
 
-Streamable HTTP is available at `/mcp/PROJECT_SLUG` and `/v2/PROJECT_SLUG/mcp`. Existing hosted endpoint configurations continue to work. Legacy SSE remains available at `/sse?project_slug=PROJECT_SLUG`. Its client follows the `/messages/` endpoint announced by the server.
+Streamable HTTP is available at `/mcp/PROJECT_SLUG` and `/v2/PROJECT_SLUG/mcp`. Legacy SSE at `/sse?project_slug=PROJECT_SLUG` remains enabled by default. Set `BIEL_MCP_ENABLE_SSE=false` or `create_app(enable_sse=False)` to disable it. The SSE client follows the `/messages/` endpoint announced by the server.
 
 Run standalone SSE with one process. Its live connection belongs to that process. For an HTTP deployment with multiple workers, provide shared session and conversation storage through the application factory. The Django integration uses its shared cache. The standalone default stores this state in memory, so restarting it loses conversations.
 
@@ -127,11 +127,44 @@ pip install "biel-mcp @ git+https://github.com/TechDocsStudio/biel-mcp.git@VERSI
 from biel_mcp.server import app
 ```
 
-Use `create_app()` from the same module for an independent application instance. Pass `store` and `conversation_store` for shared state, `api_base_url` for the backend origin, and `enable_sse=False` when serving only Streamable HTTP.
+Use `create_app()` from the same module for an independent application instance. Pass `api_base_url` for the backend origin. Streamable HTTP is the default transport.
+
+By default, the application preserves the existing hosted Host, Origin and CORS behavior. Operators can enable explicit Host and Origin checks when their deployment is configured for them:
+
+```python
+from biel_mcp.server import create_app
+
+app = create_app(
+    allowed_hosts=["mcp.example.com"],
+    allowed_origins=["https://docs.example.com"],
+)
+```
+
+Host entries are authorities without a scheme and may end in `:*` to allow ports. Origins are exact HTTP(S) origins without a path. Explicit allowlists reject wildcard entries. Omitting these options leaves policy with the hosting application.
+
+For shared state, existing `SessionStore` adapters continue to work with their original methods and UUID keys. Existing records remain readable. The default in-memory store retains its previous idle-expiry behavior. HTTP session lookup checks the project and backend. Existing private sessions can continue with `Mcp-Session-Id` alone. An explicitly supplied different HTTP key is rejected. Tool-level `api_key` arguments retain their existing behavior.
+
+Bounded storage is optional. Passing `InMemorySessionStore(limits=SessionLimits(...))` enables quotas and typed storage namespaces. Shared adapters can opt in by declaring `bounded_admission_version = 1`, providing `SessionLimits`, and implementing atomic bounded admission and updates. Upgrading Django's cache adapter to that contract remains pending. This change does not change Biel's package pin.
 
 Uvicorn starts the application's ASGI lifespan automatically. When mounting it inside another ASGI application, the host must enter `app.router.lifespan_context(app)` during startup and exit it during shutdown. Mounting an HTTP subapplication does not start its resources automatically.
 
 Set `BIEL_BASE_URL` to select your Biel backend when running the CLI. `BIEL_ALLOWED_BASE_URLS` is a comma-separated list of backend origins the operator allows. A client-supplied `base_url` must match that list. `BIEL_MCP_READ_TIMEOUT_SECONDS` sets the upstream read timeout, with a default of 600 seconds.
+
+The CLI retains its `0.0.0.0` listener and Uvicorn proxy-header defaults. Set `BIEL_MCP_HOST` to change the listener and `BIEL_MCP_PROXY_HEADERS=false` to disable proxy-header handling. `BIEL_MCP_ALLOWED_HOSTS` and `BIEL_MCP_ALLOWED_ORIGINS` configure explicit allowlists. HTTP attribution uses the ASGI peer unless trusted proxy CIDRs are explicitly supplied to the IP resolver. Configure the ASGI server's proxy trust for your deployment.
+
+Query API keys remain enabled for compatibility. Operators can migrate clients to headers, then set `BIEL_MCP_ALLOW_LEGACY_QUERY_API_KEY=false`. To require the captured API key on each session request, opt in with `BIEL_MCP_REQUIRE_SESSION_API_KEY=true` or `create_app(require_session_api_key=True)`. Conflicting header/query credentials are always rejected.
+
+### HTTP resource limits
+
+Additional HTTP limits apply only when an operator passes `HTTPResourceLimits` as `create_app(http_limits=...)`. The existing SDK body allowance and transport behavior remain the defaults.
+
+An explicit limits instance adds body and JSON budgets, upload deadlines, request admission and concurrency limits, bounded streams and tool deadlines. Excess work is rejected rather than queued. Limits apply per process. Multi-process hosts must account for aggregate capacity.
+
+Upstream limits are also optional. Pass `UpstreamBudget(UpstreamLimits(...))` as `create_server(upstream_budget=...)` or to an API helper's `budget` argument to enable response byte, JSON, formatted-output, concurrency and total-deadline limits. New field-length caps apply only with that explicit budget. Without it, existing client timeouts and input/output sizes remain supported.
+
+### Pending hardening
+
+Enforcing the new storage contract, restricting tool-level credential overrides, requiring header authentication on every request, restricting Host/Origin and listeners, disabling SSE, and enabling new resource ceilings by default require coordinated deployment or client changes. These defaults remain pending. The corresponding Daybreak findings must not be treated as fully resolved by optional controls alone.
 
 ### Docker deployment
 
@@ -143,6 +176,8 @@ docker compose up -d --build
 docker build -t biel-mcp .
 docker run -d -p 7832:7832 biel-mcp
 ```
+
+Compose retains its existing port publication. Configure the listener, proxy and allowlists for the deployment before enabling restrictive options.
 
 ## Support
 

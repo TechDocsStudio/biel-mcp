@@ -1,5 +1,7 @@
 """SDK transports with Biel-owned, optionally shared application sessions."""
 
+import asyncio
+import hmac
 import re
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, quote, urlsplit
@@ -23,7 +25,13 @@ from .api import (
 )
 from .config import DEFAULT_BASE_URL, SERVER_NAME, SERVER_VERSION
 from .context import RequestContext, current_request
-from .sessions import SessionManager
+from .http_security import (
+    DEFAULT_ALLOWED_HOSTS,
+    HTTPIngressMiddleware,
+    HTTPResourceLimits,
+    validate_transport_allowlists,
+)
+from .sessions import InMemorySessionStore, SessionCapacityError, SessionManager
 from .tools import create_server
 
 ENDPOINT = re.compile(r"(?:/mcp/([A-Za-z0-9_-]+)|/v2/([A-Za-z0-9_-]+)/mcp)")
@@ -38,6 +46,31 @@ def session_error(message="Session unavailable. Initialize a new connection."):
     )
 
 
+def request_api_key(request, *, allow_legacy_query_api_key=False):
+    """Credentials use one explicit header; legacy query transport is opt-in."""
+    query = request.query_params.getlist("api_key")
+    authorization = request.headers.getlist("authorization")
+    if len(authorization) > 1 or len(query) > 1:
+        raise ValueError("Ambiguous MCP credentials")
+    if query and not allow_legacy_query_api_key:
+        raise ValueError(
+            "Use the Authorization: Api-Key header instead of URL credentials"
+        )
+    key = ""
+    if authorization:
+        scheme, separator, key = authorization[0].partition(" ")
+        if scheme.lower() != "api-key" or not separator or not key.strip():
+            raise ValueError("Authorization must use the Api-Key scheme")
+        key = key.strip()
+    if query:
+        if authorization and not hmac.compare_digest(key, query[0]):
+            raise ValueError("Conflicting MCP credentials")
+        key = query[0]
+    if len(key) > 4096 or any(ord(char) < 33 or ord(char) > 126 for char in key):
+        raise ValueError("Invalid MCP credential")
+    return key
+
+
 class MCPHTTPBoundary:
     """Bind trusted connection configuration before entering SDK handlers."""
 
@@ -46,6 +79,36 @@ class MCPHTTPBoundary:
         self.http_app = http_app
         self.sse_app = sse_app
         self.sse_connections = {}
+        self.rpc_active = 0
+        self.rpc_peers = {}
+
+    async def limit_rpc(self, ctx, call_next):
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        context = current_request.get()
+        scope = ctx.request.scope if ctx.request is not None else {}
+        context = scope.get("biel_mcp_context", context)
+        peer = context.defaults.get("client_ip", "unknown") if context else "unknown"
+        limits = self.owner.state.http_limits
+        if (
+            self.rpc_active >= limits.max_concurrent
+            or self.rpc_peers.get(peer, 0) >= limits.max_concurrent_per_peer
+        ):
+            raise MCPError(code=-32000, message="Tool execution capacity exceeded")
+        self.rpc_active += 1
+        self.rpc_peers[peer] = self.rpc_peers.get(peer, 0) + 1
+        try:
+            try:
+                return await asyncio.wait_for(call_next(ctx), limits.request_timeout)
+            except asyncio.TimeoutError:
+                raise MCPError(
+                    code=-32000, message="Tool execution deadline exceeded"
+                ) from None
+        finally:
+            self.rpc_active -= 1
+            self.rpc_peers[peer] -= 1
+            if not self.rpc_peers[peer]:
+                del self.rpc_peers[peer]
 
     async def initialize(self, ctx, call_next):
         context = current_request.get()
@@ -74,9 +137,18 @@ class MCPHTTPBoundary:
                     "metadata",
                 )
             }
-            context.session_id = await context.sessions.create_session(
-                **fields, client_name=name, client_version=version
-            )
+            try:
+                context.session_id = await context.sessions.create_session(
+                    **fields,
+                    client_name=name,
+                    client_version=version,
+                    source_id=context.defaults.get("client_ip", "unknown"),
+                )
+            except SessionCapacityError:
+                scope["biel_mcp_response_status"] = 429
+                raise MCPError(
+                    code=-32000, message="Session capacity exceeded"
+                ) from None
         scope["biel_mcp_response_session_id"] = context.session_id
         return result
 
@@ -86,9 +158,20 @@ class MCPHTTPBoundary:
         if root_path and (path == root_path or path.startswith(root_path + "/")):
             path = path[len(root_path) :]
 
+        request = Request(scope, receive)
+        try:
+            api_key = request_api_key(
+                request,
+                allow_legacy_query_api_key=self.owner.state.allow_legacy_query_api_key,
+            )
+        except ValueError as error:
+            return await JSONResponse({"error": str(error)}, 400)(scope, receive, send)
         if self.sse_app is not None and path == "/messages/":
-            request = Request(scope, receive)
             context = self.sse_connections.get(request.query_params.get("session_id"))
+            if context is None or not hmac.compare_digest(
+                context.defaults.get("api_key", ""), api_key
+            ):
+                return await session_error()(scope, receive, send)
             if context is not None:
                 context = RequestContext(
                     defaults={
@@ -140,7 +223,7 @@ class MCPHTTPBoundary:
             )
         defaults = {
             "project_slug": project_slug,
-            "api_key": request.query_params.get("api_key", ""),
+            "api_key": api_key,
             "base_url": base_url,
             "domain": request.query_params.get("domain", ""),
             "metadata": request.query_params.get("metadata", ""),
@@ -156,7 +239,12 @@ class MCPHTTPBoundary:
         await state.conversation_manager.cleanup_expired_sessions()
         if session_id:
             session = await state.session_manager.get_session(session_id)
-            if session is None or session.get("project_slug") != project_slug:
+            if (
+                session is None
+                or session.get("project_slug") != project_slug
+                or not hmac.compare_digest(session.get("api_key", ""), api_key)
+                or normalize_base_url(session.get("base_url", "")) != base_url
+            ):
                 return await session_error()(scope, receive, send)
             if (
                 normalize_base_url(session.get("base_url", ""))
@@ -260,12 +348,27 @@ def create_app(
     api_base_url=DEFAULT_BASE_URL,
     allowed_base_urls=None,
     client=None,
-    enable_sse=True,
+    enable_sse=False,
+    allowed_hosts=None,
+    allowed_origins=(),
+    http_limits=None,
+    allow_legacy_query_api_key=False,
 ):
     """Create an independent app; the ASGI host must run its lifespan."""
+    hosts, origins = validate_transport_allowlists(
+        DEFAULT_ALLOWED_HOSTS if allowed_hosts is None else allowed_hosts,
+        allowed_origins,
+    )
+    limits = http_limits or HTTPResourceLimits()
+    if store is None and conversation_store is None:
+        store = conversation_store = InMemorySessionStore()
     app = Starlette()
-    app.state.session_manager = SessionManager(store=store)
-    app.state.conversation_manager = SessionManager(store=conversation_store)
+    app.state.allow_legacy_query_api_key = allow_legacy_query_api_key
+    app.state.http_limits = limits
+    app.state.session_manager = SessionManager(store=store, kind="transport")
+    app.state.conversation_manager = SessionManager(
+        store=conversation_store, kind="conversation"
+    )
     app.state.api_base_url = normalize_base_url(api_base_url)
     app.state.allowed_base_urls = frozenset(
         normalize_base_url(url)
@@ -274,17 +377,29 @@ def create_app(
         )
     )
     boundary = MCPHTTPBoundary(app, None)
-    server = create_server(client=client, middleware=[boundary.initialize])
-    # Public endpoints accept non-cookie clients from any origin; hosting owns Host validation.
-    security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    server = create_server(
+        client=client, middleware=[boundary.limit_rpc, boundary.initialize]
+    )
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(
+            dict.fromkeys(
+                [*hosts, *(host[:-2] for host in hosts if host.endswith(":*"))]
+            )
+        ),
+        allowed_origins=list(origins),
+    )
     boundary.http_app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,
+        max_request_body_size=limits.max_body_bytes,
         transport_security=security,
     )
     if enable_sse:
-        sse_server = create_server(client=client)
-        boundary.sse_app = sse_server.sse_app(transport_security=security)
+        sse_server = create_server(client=client, middleware=[boundary.limit_rpc])
+        boundary.sse_app = sse_server.sse_app(
+            transport_security=security, max_request_body_size=limits.max_body_bytes
+        )
         app.state.sse_server = sse_server
     app.state.mcp_server = server
 
@@ -312,10 +427,24 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=list(origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Mcp-Protocol-Version",
+            "Mcp-Session-Id",
+            "Mcp-Method",
+            "Mcp-Name",
+            "Last-Event-ID",
+        ],
         expose_headers=["Mcp-Session-Id"],
+    )
+    app.add_middleware(
+        HTTPIngressMiddleware,
+        limits=limits,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
     )
     return app

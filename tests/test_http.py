@@ -6,6 +6,7 @@ import socket
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from unittest import IsolatedAsyncioTestCase
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import httpx2
@@ -121,6 +122,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
             store=self.sessions,
             conversation_store=self.conversations,
             client=self.upstream,
+            allowed_hosts=["testserver", "127.0.0.1:*"],
+            allowed_origins=["https://docs.example.com"],
+            allow_legacy_query_api_key=True,
             **kwargs,
         )
         await self.stack.enter_async_context(LifespanManager(app))
@@ -137,10 +141,12 @@ class HTTPTest(IsolatedAsyncioTestCase):
 
     async def established(self, path="/mcp/docs?api_key=private-key", client=None):
         client = client or self.client
-        initialized = await client.post(path, json=initialize())
+        key = parse_qs(urlsplit(path).query).get("api_key", ["private-key"])[0]
+        authorization = {"Authorization": f"Api-Key {key}"}
+        initialized = await client.post(path, json=initialize(), headers=authorization)
         self.assertEqual(initialized.status_code, 200, initialized.text)
         identifier = initialized.headers["MCP-Session-Id"]
-        headers = {"MCP-Session-Id": identifier}
+        headers = {"MCP-Session-Id": identifier, **authorization}
         response = await client.post(
             path,
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -166,6 +172,8 @@ class HTTPTest(IsolatedAsyncioTestCase):
             json=body,
             headers={
                 "MCP-Protocol-Version": "2026-07-28",
+                "Authorization": "Api-Key "
+                + parse_qs(urlsplit(path).query).get("api_key", ["private-key"])[0],
                 "Mcp-Method": body["method"],
                 "Mcp-Name": body["params"].get("name", ""),
             },
@@ -257,7 +265,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
         other = await self.http(await self.new_app())
         path = "/mcp/docs?api_key=private-key&domain=https%3A%2F%2Fdocs.example.com&metadata=docs-mcp"
         identifier, headers = await self.established(path)
-        self.sessions.sessions[identifier]["mcp_transport"] = "sse"
+        self.sessions.sessions[self.app.state.session_manager.storage_key(identifier)][
+            "mcp_transport"
+        ] = "sse"
         first = await self.client.post(
             path, json=call(message="first"), headers=headers
         )
@@ -286,7 +296,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
             "backend-chat-1",
         )
 
-    async def test_pre_refactor_session_records_work_without_reinitialization(self):
+    async def test_typed_session_resumes_with_the_matching_authorization_header(self):
         identifier = await self.app.state.session_manager.create_session(
             project_slug="docs",
             api_key="private-key",
@@ -299,7 +309,10 @@ class HTTPTest(IsolatedAsyncioTestCase):
         response = await self.client.post(
             "/mcp/docs",
             json=call(message="next"),
-            headers={"MCP-Session-Id": identifier},
+            headers={
+                "MCP-Session-Id": identifier,
+                "Authorization": "Api-Key private-key",
+            },
         )
         self.assertFalse(response.json()["result"]["isError"])
         self.assertEqual(
@@ -331,9 +344,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
             404,
         )
         identifier, headers = await self.established()
-        self.sessions.sessions[identifier]["last_active"] = datetime.now() - timedelta(
-            seconds=SESSION_TIMEOUT + 1
-        )
+        self.sessions.sessions[self.app.state.session_manager.storage_key(identifier)][
+            "last_active"
+        ] = datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
         self.assertEqual(
             (
                 await other.post(
@@ -400,9 +413,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
         )
         self.assertTrue(result.json()["result"]["isError"])
         self.assertEqual(len(self.backend.requests), count)
-        self.conversations.sessions[identifier]["last_active"] = (
-            datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
-        )
+        self.conversations.sessions[
+            self.app.state.conversation_manager.storage_key(identifier)
+        ]["last_active"] = datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
         expired = await self.modern(call(message="expired", conversation_id=identifier))
         self.assertTrue(expired.json()["result"]["isError"])
 
@@ -516,6 +529,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
                 (b"host", b"testserver"),
                 (b"accept", b"text/event-stream"),
                 (b"mcp-session-id", headers["MCP-Session-Id"].encode()),
+                (b"authorization", b"Api-Key private-key"),
                 (b"mcp-protocol-version", b"2025-11-25"),
             ],
         }
@@ -531,7 +545,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
             json=initialize(),
             headers={"Origin": "https://docs.example.com"},
         )
-        self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(
+            response.headers["Access-Control-Allow-Origin"], "https://docs.example.com"
+        )
         self.assertIn(
             "Mcp-Session-Id", response.headers["Access-Control-Expose-Headers"]
         )
@@ -573,7 +589,9 @@ class HTTPTest(IsolatedAsyncioTestCase):
         listener.listen()
         listener.setblocking(False)
         port = listener.getsockname()[1]
-        application = create_app(client=self.upstream)
+        application = create_app(
+            client=self.upstream, enable_sse=True, allow_legacy_query_api_key=True
+        )
         server = uvicorn.Server(
             uvicorn.Config(application, log_level="error", lifespan="on")
         )
@@ -589,7 +607,7 @@ class HTTPTest(IsolatedAsyncioTestCase):
             self.assertTrue(server.started)
             url = f"http://127.0.0.1:{port}/sse?project_slug=docs&api_key=sse-key&domain=https%3A%2F%2Fdocs.example.com&metadata=sse-docs"
             async with Client(
-                sse_client(url),
+                sse_client(url, headers={"Authorization": "Api-Key sse-key"}),
                 mode="legacy",
                 client_info=Implementation(name="sse-client", version="1"),
             ) as client:

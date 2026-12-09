@@ -1,9 +1,15 @@
 """Biel API requests, public errors and tool result formatting."""
 
+import asyncio
+import ipaddress
 import logging
 import re
+import threading
 import time
+import zlib
+from collections import Counter
 from contextlib import asynccontextmanager
+from hmac import compare_digest
 from typing import Any
 
 import httpx
@@ -16,11 +22,126 @@ from .config import (
     BIEL_SEARCH_PATH_TEMPLATE,
     CLIENT_IDENTITY_MAX_LENGTH,
     DEFAULT_BASE_URL,
+    MAX_API_KEY_CHARS,
+    MAX_DOMAIN_CHARS,
+    MAX_MESSAGE_CHARS,
+    MAX_METADATA_CHARS,
+    MAX_PROJECT_SLUG_CHARS,
+    MAX_QUERY_CHARS,
     PROJECT_SLUG_PATTERN,
     REQUEST_TIMEOUT,
+    UpstreamLimits,
 )
 
 logger = logging.getLogger("biel-mcp")
+
+
+class UpstreamLimitError(ValueError):
+    """The request exceeds a host-owned processing budget."""
+
+
+class UpstreamBudget:
+    def __init__(self, limits: UpstreamLimits | None = None):
+        self.limits = limits or UpstreamLimits()
+        self._active = 0
+        self._sources = Counter()
+        self._lock = threading.Lock()
+
+    @asynccontextmanager
+    async def claim(self, source):
+        with self._lock:
+            if (
+                self._active >= self.limits.max_concurrent
+                or self._sources[source] >= self.limits.max_source_concurrent
+            ):
+                raise UpstreamLimitError(
+                    "Biel.ai request capacity reached. Retry shortly."
+                )
+            self._active += 1
+            self._sources[source] += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active -= 1
+                self._sources[source] -= 1
+                if not self._sources[source]:
+                    del self._sources[source]
+
+
+_DEFAULT_BUDGET = UpstreamBudget()
+
+
+def _check_json_budget(value, limits):
+    pending = [(value, 0)]
+    nodes = 0
+    while pending:
+        item, depth = pending.pop()
+        nodes += 1
+        if nodes > limits.max_json_nodes or depth > limits.max_json_depth:
+            raise UpstreamLimitError("Biel.ai response exceeds processing limits.")
+        if isinstance(item, dict):
+            pending.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+
+
+async def _read_bounded_response(response, limits):
+    declared = response.headers.get("content-length")
+    if declared is not None and (
+        not declared.isdecimal() or int(declared) > limits.max_wire_bytes
+    ):
+        raise UpstreamLimitError("Biel.ai response exceeds processing limits.")
+    if response.is_stream_consumed:
+        # Mock/injected transports may supply a preloaded response. Real HTTP
+        # transfers enter with an unread stream and are decoded under the cap.
+        content = response.content
+        if len(content) > limits.max_decoded_bytes:
+            raise UpstreamLimitError("Biel.ai response exceeds processing limits.")
+    else:
+        encoding = response.headers.get("content-encoding", "identity").strip().lower()
+        if encoding not in {"", "identity", "gzip", "deflate"}:
+            raise UpstreamLimitError("Unsupported Biel.ai response encoding.")
+        decoder = (
+            zlib.decompressobj(31 if encoding == "gzip" else 15)
+            if encoding in {"gzip", "deflate"}
+            else None
+        )
+        decoded = bytearray()
+        wire = 0
+        async for chunk in response.aiter_raw():
+            wire += len(chunk)
+            if wire > limits.max_wire_bytes:
+                raise UpstreamLimitError("Biel.ai response exceeds processing limits.")
+            decoded.extend(
+                decoder.decompress(chunk, limits.max_decoded_bytes - len(decoded) + 1)
+                if decoder
+                else chunk
+            )
+            if len(decoded) > limits.max_decoded_bytes or (
+                decoder and decoder.unconsumed_tail
+            ):
+                raise UpstreamLimitError("Biel.ai response exceeds processing limits.")
+        if decoder and (not decoder.eof or decoder.unused_data):
+            raise UpstreamLimitError("Invalid compressed Biel.ai response.")
+        content = bytes(decoded)
+    headers = [
+        (key, value)
+        for key, value in response.headers.multi_items()
+        if key.lower() not in {"content-encoding", "content-length"}
+    ]
+    return httpx.Response(response.status_code, headers=headers, content=content)
+
+
+async def _bounded_request(upstream, method, url, *, budget, source, **kwargs):
+    async def transfer():
+        async with upstream.stream(
+            method, url, follow_redirects=False, timeout=REQUEST_TIMEOUT, **kwargs
+        ) as response:
+            return await _read_bounded_response(response, budget.limits)
+
+    async with budget.claim(source):
+        return await asyncio.wait_for(transfer(), timeout=budget.limits.total_timeout)
 
 
 @asynccontextmanager
@@ -55,19 +176,30 @@ def create_error_response(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": f"Error: {message}"}], "isError": True}
 
 
-def get_client_ip(request: Request) -> str:
-    """Extract real client IP considering common proxy headers"""
-    if "cf-connecting-ip" in request.headers:
-        return request.headers["cf-connecting-ip"].strip()
-
-    if "x-real-ip" in request.headers:
-        return request.headers["x-real-ip"].strip()
-
-    x_forwarded_for = request.headers.get("x-forwarded-for", "")
-    if x_forwarded_for:
-        return x_forwarded_for.split(",")[0].strip()
-
-    return request.client.host if request.client else ""
+def get_client_ip(request: Request, *, trusted_proxy_cidrs=()) -> str:
+    """Trust the ASGI peer unless an explicit proxy network authorizes XFF."""
+    try:
+        peer = ipaddress.ip_address(request.client.host) if request.client else None
+    except ValueError:
+        return ""
+    if peer is None:
+        return ""
+    networks = tuple(ipaddress.ip_network(value) for value in trusted_proxy_cidrs)
+    if not any(peer in network for network in networks):
+        return str(peer)
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if len(forwarded) > 1024:
+        return str(peer)
+    values = forwarded.split(",") if forwarded else []
+    if len(values) > 8:
+        return str(peer)
+    try:
+        chain = [ipaddress.ip_address(value.strip()) for value in values] + [peer]
+    except ValueError:
+        return str(peer)
+    while len(chain) > 1 and any(chain[-1] in network for network in networks):
+        chain.pop()
+    return str(chain[-1])
 
 
 def header_safe(value: Any) -> str:
@@ -103,6 +235,16 @@ def create_success_response(text: str) -> dict[str, Any]:
 def validate_biel_request(arguments: dict[str, Any]) -> str | None:
     """Validate Biel.ai request arguments. Returns error message if invalid, None if valid."""
     mode = arguments.get("mode", "answer")
+    for name, maximum in (
+        ("message", MAX_QUERY_CHARS if mode == "search" else MAX_MESSAGE_CHARS),
+        ("metadata", MAX_METADATA_CHARS),
+        ("domain", MAX_DOMAIN_CHARS),
+        ("api_key", MAX_API_KEY_CHARS),
+        ("project_slug", MAX_PROJECT_SLUG_CHARS),
+    ):
+        value = arguments.get(name, "")
+        if not isinstance(value, str) or len(value) > maximum:
+            return f"Invalid or oversized {name.replace('_', ' ')}"
     if mode != "get" and (
         not isinstance(arguments.get("message"), str)
         or not arguments["message"].strip()
@@ -273,10 +415,13 @@ async def query_biel_document(
     defaults: dict[str, str] | None = None,
     *,
     client: httpx.AsyncClient | None = None,
+    budget: UpstreamBudget | None = None,
 ):
     if not isinstance(arguments, dict):
         return create_error_response("Tool arguments must be an object."), None, None
-    return await query_biel_api({**arguments, "mode": "get"}, defaults, client=client)
+    return await query_biel_api(
+        {**arguments, "mode": "get"}, defaults, client=client, budget=budget
+    )
 
 
 async def query_biel_ai(
@@ -284,11 +429,12 @@ async def query_biel_ai(
     defaults: dict[str, str] | None = None,
     *,
     client: httpx.AsyncClient | None = None,
+    budget: UpstreamBudget | None = None,
 ) -> tuple[dict[str, Any], str | None, str | None]:
     if not isinstance(arguments, dict):
         return create_error_response("Tool arguments must be an object."), None, None
     return await query_biel_api(
-        {**arguments, "mode": "answer"}, defaults, client=client
+        {**arguments, "mode": "answer"}, defaults, client=client, budget=budget
     )
 
 
@@ -297,6 +443,7 @@ async def query_biel_search(
     defaults: dict[str, str] | None = None,
     *,
     client: httpx.AsyncClient | None = None,
+    budget: UpstreamBudget | None = None,
 ) -> tuple[dict[str, Any], str | None, str | None]:
     if not isinstance(arguments, dict):
         return create_error_response("Tool arguments must be an object."), None, None
@@ -304,6 +451,7 @@ async def query_biel_search(
         {**arguments, "message": arguments.get("query"), "mode": "search"},
         defaults,
         client=client,
+        budget=budget,
     )
 
 
@@ -312,6 +460,7 @@ async def query_biel_api(
     defaults: dict[str, str] | None = None,
     *,
     client: httpx.AsyncClient | None = None,
+    budget: UpstreamBudget | None = None,
 ) -> tuple[dict[str, Any], str | None, str | None]:
     """Relay an API request and return its result plus any conversation credentials."""
     if not isinstance(arguments, dict):
@@ -328,6 +477,23 @@ async def query_biel_api(
     ):
         return (
             create_error_response("The project is fixed by this connection."),
+            None,
+            None,
+        )
+    captured_key = (defaults or {}).get("api_key", "")
+    provided_key = arguments.get("api_key", "")
+    if (
+        captured_key
+        and provided_key
+        and (
+            not isinstance(provided_key, str)
+            or not compare_digest(
+                provided_key.encode("utf-8"), captured_key.encode("utf-8")
+            )
+        )
+    ):
+        return (
+            create_error_response("The API key is fixed by this connection."),
             None,
             None,
         )
@@ -426,6 +592,7 @@ async def query_biel_api(
 
     headers = {
         "Content-Type": "application/json",
+        "Accept-Encoding": "gzip, deflate",
         "X-Biel-Source": "mcp",  # Identifies requests coming from the MCP server
         "X-MCP-Transport": transport,
     }
@@ -464,34 +631,40 @@ async def query_biel_api(
     upstream_request_id = ""
     try:
         async with api_client(client) as upstream:
+            request_kwargs = {"headers": headers}
+            method = "GET" if mode in {"search", "get"} else "POST"
             if mode == "search":
-                response = await upstream.get(
-                    full_url,
-                    params={
-                        "q": message,
-                        "url": domain or base_url,
-                        "source_types": "all",
-                        "search_type": "hybrid",
-                    },
-                    headers=headers,
-                )
+                request_kwargs["params"] = {
+                    "q": message,
+                    "url": domain or base_url,
+                    "source_types": "all",
+                    "search_type": "hybrid",
+                }
             elif mode == "get":
-                response = await upstream.get(
-                    full_url,
-                    params={
-                        "url": domain or base_url,
-                        "cursor": arguments.get("cursor", ""),
-                        "limit": arguments.get("limit", 20),
-                    },
-                    headers=headers,
-                )
+                request_kwargs["params"] = {
+                    "url": domain or base_url,
+                    "cursor": arguments.get("cursor", ""),
+                    "limit": arguments.get("limit", 20),
+                }
             else:
-                response = await upstream.post(full_url, json=payload, headers=headers)
+                request_kwargs["json"] = payload
+            budget = budget or _DEFAULT_BUDGET
+            response = await _bounded_request(
+                upstream,
+                method,
+                full_url,
+                budget=budget,
+                source=client_ip or "unknown",
+                **request_kwargs,
+            )
             upstream_status = response.status_code
             upstream_request_id = header_safe(response.headers.get("x-request-id", ""))
 
             if response.status_code in (200, 201):
                 data = response.json()
+                _check_json_budget(data, budget.limits)
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid Biel.ai response")
                 if mode == "search":
                     formatted_response = format_search_response(
                         data, arguments.get("limit", 5)
@@ -502,6 +675,19 @@ async def query_biel_api(
                     formatted_response = format_document_response(data)
                 else:
                     formatted_response = format_biel_response(data)
+                if (
+                    len(formatted_response.encode("utf-8"))
+                    > budget.limits.max_result_bytes
+                ):
+                    raise UpstreamLimitError(
+                        "Biel.ai response exceeds processing limits."
+                    )
+                if mode == "answer" and any(
+                    data.get(field) is not None
+                    and (not isinstance(data[field], str) or len(data[field]) > 8192)
+                    for field in ("chat_uuid", "restore_token")
+                ):
+                    raise ValueError("Invalid conversation credentials")
                 outcome = "success"
                 if mode != "answer":
                     return create_success_response(formatted_response), None, None
@@ -540,7 +726,10 @@ async def query_biel_api(
                     None,
                 )
 
-    except httpx.TimeoutException:
+    except UpstreamLimitError as error:
+        outcome = "resource_limit"
+        return create_error_response(str(error)), None, None
+    except (httpx.TimeoutException, asyncio.TimeoutError):
         outcome = "timeout"
         return (
             create_error_response("⏱️ Timeout: Biel.ai took too long to respond"),

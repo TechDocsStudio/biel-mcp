@@ -4,9 +4,10 @@ services:
   biel-mcp-server:
     build: .
     ports:
-      - "7832:7832"
+      - "127.0.0.1:7832:7832"
     environment:
       - PYTHONUNBUFFERED=1
+      - BIEL_MCP_HOST=0.0.0.0
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:7832/health"]

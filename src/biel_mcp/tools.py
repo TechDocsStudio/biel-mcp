@@ -13,9 +13,18 @@ from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
 from . import api
-from .config import DEFAULT_BASE_URL, SERVER_NAME, SERVER_VERSION
+from .config import (
+    DEFAULT_BASE_URL,
+    MAX_API_KEY_CHARS,
+    MAX_DOMAIN_CHARS,
+    MAX_MESSAGE_CHARS,
+    MAX_METADATA_CHARS,
+    MAX_QUERY_CHARS,
+    SERVER_NAME,
+    SERVER_VERSION,
+)
 from .context import RequestContext, current_request
-from .sessions import SessionManager
+from .sessions import SessionCapacityError, SessionManager
 
 AI_DESCRIPTION = (
     "Ask Biel.ai to generate an answer grounded in this project's indexed "
@@ -48,12 +57,19 @@ DOCUMENT_DESCRIPTION = (
 )
 
 ApiKey = Annotated[
-    str, Field(strict=True, description="API key for authentication (optional)")
+    str,
+    Field(
+        strict=True,
+        max_length=MAX_API_KEY_CHARS,
+        description="API key for a public stateless connection (optional); never overrides captured authorization",
+    ),
 ]
 Domain = Annotated[
     str,
     Field(
-        strict=True, description="Domain URL if Allowed domains is enabled (optional)"
+        strict=True,
+        max_length=MAX_DOMAIN_CHARS,
+        description="Domain URL if Allowed domains is enabled (optional)",
     ),
 ]
 Limit = Annotated[int, Field(strict=True, ge=1, le=20)]
@@ -114,7 +130,10 @@ def same_authority(
 
 
 def create_server(
-    *, client: httpx.AsyncClient | None = None, middleware: Sequence[Any] = ()
+    *,
+    client: httpx.AsyncClient | None = None,
+    middleware: Sequence[Any] = (),
+    upstream_budget: api.UpstreamBudget | None = None,
 ) -> MCPServer:
     allowed: dict[str, set[str]] = {}
 
@@ -131,6 +150,23 @@ def create_server(
                 return result_from_api(
                     api.create_error_response("Unexpected tool arguments.")
                 )
+            if isinstance(arguments, dict):
+                provided_key = arguments.get("api_key", "")
+                bound = request_context(ctx)
+                captured = bound.defaults.get("api_key", "")
+                if (
+                    provided_key
+                    and isinstance(provided_key, str)
+                    and (captured or bound.session_id)
+                    and not compare_digest(
+                        provided_key.encode("utf-8"), captured.encode("utf-8")
+                    )
+                ):
+                    return result_from_api(
+                        api.create_error_response(
+                            "The API key is fixed by this connection; use its Authorization header."
+                        )
+                    )
         return await call_next(ctx)
 
     @asynccontextmanager
@@ -160,7 +196,12 @@ def create_server(
     async def biel_ai(
         ctx: Context,
         message: Annotated[
-            str, Field(strict=True, description="Question for Biel.ai to answer")
+            str,
+            Field(
+                strict=True,
+                max_length=MAX_MESSAGE_CHARS,
+                description="Question for Biel.ai to answer",
+            ),
         ],
         api_key: ApiKey = "",
         domain: Domain = "",
@@ -168,6 +209,7 @@ def create_server(
             str,
             Field(
                 strict=True,
+                max_length=MAX_METADATA_CHARS,
                 description="Metadata to tag the conversation source (optional)",
             ),
         ] = "",
@@ -217,22 +259,14 @@ def create_server(
                     }
                 )
 
-        result, chat_uuid, restore_token = await api.query_biel_ai(
-            arguments, defaults, client=ctx.request_context.lifespan_context
+        validation_error = api.validate_biel_request(
+            {**arguments, "project_slug": defaults.get("project_slug", "")}
         )
-        if result.get("isError"):
-            return result_from_api(result)
-        credentials_valid = all(
-            isinstance(value, str) and value for value in (chat_uuid, restore_token)
-        )
-        if modern and not credentials_valid:
-            return result_from_api(
-                api.create_error_response(
-                    "Biel.ai returned incomplete conversation credentials. Please try again."
-                )
-            )
-        if credentials_valid and manager is not None:
-            if identifier is None:
+        if validation_error:
+            return result_from_api(api.create_error_response(validation_error))
+        created = False
+        if modern and identifier is None:
+            try:
                 identifier = await manager.create_session(
                     project_slug=defaults["project_slug"],
                     api_key=effective_key,
@@ -241,8 +275,53 @@ def create_server(
                     metadata=metadata or defaults.get("metadata", ""),
                     client_name=defaults.get("client_name", ""),
                     client_version=defaults.get("client_version", ""),
+                    source_id=defaults.get("client_ip", "unknown"),
                 )
-            await manager.record_chat_credentials(identifier, chat_uuid, restore_token)
+                created = True
+            except SessionCapacityError:
+                return result_from_api(
+                    api.create_error_response(
+                        "Conversation storage capacity reached. Retry shortly."
+                    )
+                )
+        try:
+            result, chat_uuid, restore_token = await api.query_biel_ai(
+                arguments,
+                defaults,
+                client=ctx.request_context.lifespan_context,
+                budget=upstream_budget,
+            )
+            if result.get("isError"):
+                if created:
+                    await manager.delete_session(identifier)
+                return result_from_api(result)
+            credentials_valid = all(
+                isinstance(value, str) and value for value in (chat_uuid, restore_token)
+            )
+            if modern and not credentials_valid:
+                if created:
+                    await manager.delete_session(identifier)
+                return result_from_api(
+                    api.create_error_response(
+                        "Biel.ai returned incomplete conversation credentials. Please try again."
+                    )
+                )
+            if credentials_valid and manager is not None:
+                await manager.record_chat_credentials(
+                    identifier, chat_uuid, restore_token
+                )
+        except SessionCapacityError:
+            if created:
+                await manager.delete_session(identifier)
+            return result_from_api(
+                api.create_error_response(
+                    "Conversation storage capacity reached. Retry shortly."
+                )
+            )
+        except BaseException:
+            if created:
+                await manager.delete_session(identifier)
+            raise
         if modern and identifier is not None and chat_uuid and restore_token:
             result = {
                 **result,
@@ -259,7 +338,11 @@ def create_server(
         ctx: Context,
         query: Annotated[
             str,
-            Field(strict=True, description="Documentation question or search terms"),
+            Field(
+                strict=True,
+                max_length=MAX_QUERY_CHARS,
+                description="Documentation question or search terms",
+            ),
         ],
         limit: Limit = 5,
         api_key: ApiKey = "",
@@ -270,6 +353,7 @@ def create_server(
             {"query": query, "limit": limit, "api_key": api_key, "domain": domain},
             defaults,
             client=ctx.request_context.lifespan_context,
+            budget=upstream_budget,
         )
         return result_from_api(result)
 
@@ -308,6 +392,7 @@ def create_server(
             },
             defaults,
             client=ctx.request_context.lifespan_context,
+            budget=upstream_budget,
         )
         return result_from_api(result)
 

@@ -42,11 +42,11 @@ class ApplicationStoreTest(IsolatedAsyncioTestCase):
         store = InMemorySessionStore()
         manager = SessionManager(store=store)
         identifier = await manager.create_session("docs")
-        store.sessions[identifier]["last_active"] = datetime.now() - timedelta(
-            seconds=SESSION_TIMEOUT + 1
+        store.sessions[manager.storage_key(identifier)]["last_active"] = (
+            datetime.now() - timedelta(seconds=SESSION_TIMEOUT + 1)
         )
         self.assertIsNone(await manager.get_session(identifier))
-        self.assertNotIn(identifier, store.sessions)
+        self.assertNotIn(manager.storage_key(identifier), store.sessions)
 
     async def test_simultaneous_claims_keep_one_complete_pair(self):
         manager = SessionManager()

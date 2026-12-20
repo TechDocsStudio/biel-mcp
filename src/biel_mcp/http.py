@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
+from mcp.shared.jsonrpc_dispatcher import progress_token_from_params
 from mcp.types import ErrorData, JSONRPCError
 from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from starlette.applications import Starlette
@@ -23,7 +24,12 @@ from .api import (
     normalize_base_url,
     resolve_base_url,
 )
-from .config import DEFAULT_BASE_URL, SERVER_NAME, SERVER_VERSION
+from .config import (
+    DEFAULT_BASE_URL,
+    HEARTBEAT_INTERVAL,
+    SERVER_NAME,
+    SERVER_VERSION,
+)
 from .context import RequestContext, current_request
 from .http_security import (
     HTTPIngressMiddleware,
@@ -31,6 +37,7 @@ from .http_security import (
     validate_transport_allowlists,
 )
 from .sessions import SessionCapacityError, SessionManager
+from .slow_responses import SlowResponse, accepts_event_stream
 from .tools import create_server
 
 ENDPOINT = re.compile(r"(?:/mcp/([A-Za-z0-9_-]+)|/v2/([A-Za-z0-9_-]+)/mcp)")
@@ -73,13 +80,23 @@ def request_api_key(request, *, allow_legacy_query_api_key=True):
 class MCPHTTPBoundary:
     """Bind trusted connection configuration before entering SDK handlers."""
 
-    def __init__(self, owner, http_app, sse_app=None):
+    def __init__(
+        self, owner, http_app, sse_app=None, *, heartbeat_interval=HEARTBEAT_INTERVAL
+    ):
         self.owner = owner
+        self.heartbeat_interval = heartbeat_interval
         self.http_app = http_app
         self.sse_app = sse_app
         self.sse_connections = {}
         self.rpc_active = 0
         self.rpc_peers = {}
+
+    async def track_progress(self, ctx, call_next):
+        if ctx.method == "tools/call" and ctx.request is not None:
+            ctx.request.scope["biel_mcp_progress_token"] = progress_token_from_params(
+                ctx.params
+            )
+        return await call_next(ctx)
 
     async def limit_rpc(self, ctx, call_next):
         if ctx.method != "tools/call" or self.owner.state.http_limits is None:
@@ -343,6 +360,13 @@ class MCPHTTPBoundary:
 
         token = current_request.set(context)
         try:
+            if not is_sse and accepts_event_stream(scope):
+                response = SlowResponse(
+                    scope=rewritten,
+                    send=application_send,
+                    interval=self.heartbeat_interval,
+                )
+                return await response.run(target, receive)
             return await target(rewritten, receive, application_send)
         finally:
             current_request.reset(token)
@@ -363,6 +387,7 @@ def create_app(
     http_limits: HTTPResourceLimits | None = None,
     allow_legacy_query_api_key=True,
     require_session_api_key=False,
+    heartbeat_interval=HEARTBEAT_INTERVAL,
 ):
     """Create an independent app; the ASGI host must run its lifespan."""
     hosts, origins = validate_transport_allowlists(allowed_hosts, allowed_origins)
@@ -382,9 +407,10 @@ def create_app(
             allowed_base_urls if allowed_base_urls is not None else {api_base_url}
         )
     )
-    boundary = MCPHTTPBoundary(app, None)
+    boundary = MCPHTTPBoundary(app, None, heartbeat_interval=heartbeat_interval)
     server = create_server(
-        client=client, middleware=[boundary.limit_rpc, boundary.initialize]
+        client=client,
+        middleware=[boundary.track_progress, boundary.limit_rpc, boundary.initialize],
     )
     # Hosting retains Host/Origin ownership unless explicit allowlists are supplied.
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)

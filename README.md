@@ -74,7 +74,7 @@ Clients using protocol `2026-07-28` do not initialize a session. Call `biel_ai` 
 {"message": "How do I authenticate with the SDK?"}
 ```
 
-The result includes an opaque conversation ID in its text and in `structuredContent.conversation_id`. Pass that value on the next call:
+The result includes an opaque conversation ID in its text and in `structuredContent.conversation_id`. `structuredContent.answer` repeats the answer for clients that read structured content instead of text. Pass that value on the next call:
 
 ```json
 {"message": "Can I rotate that credential?", "conversation_id": "CONVERSATION_ID_FROM_PREVIOUS_RESULT"}
@@ -149,6 +149,8 @@ Bounded storage is optional. Passing `InMemorySessionStore(limits=SessionLimits(
 Uvicorn starts the application's ASGI lifespan automatically. When mounting it inside another ASGI application, the host must enter `app.router.lifespan_context(app)` during startup and exit it during shutdown. Mounting an HTTP subapplication does not start its resources automatically.
 
 Set `BIEL_BASE_URL` to select your Biel backend when running the CLI. `BIEL_ALLOWED_BASE_URLS` is a comma-separated list of backend origins the operator allows. A client-supplied `base_url` must match that list. `BIEL_MCP_READ_TIMEOUT_SECONDS` sets the upstream read timeout, with a default of 600 seconds.
+
+A Streamable HTTP tool call that takes more than five seconds is answered as an event stream, if the client accepts `text/event-stream`. The server then sends a heartbeat every five seconds until the result is ready. Heartbeats are progress notifications when the request includes a progress token. Faster calls return JSON. Proxies in front of the server must not buffer event streams.
 
 The CLI retains its `0.0.0.0` listener and Uvicorn proxy-header defaults. Set `BIEL_MCP_HOST` to change the listener and `BIEL_MCP_PROXY_HEADERS=false` to disable proxy-header handling. `BIEL_MCP_ALLOWED_HOSTS` and `BIEL_MCP_ALLOWED_ORIGINS` configure explicit allowlists. HTTP attribution uses the ASGI peer unless trusted proxy CIDRs are explicitly supplied to the IP resolver. Configure the ASGI server's proxy trust for your deployment.
 

@@ -298,13 +298,18 @@ def create_server(
                 await manager.delete_session(identifier)
             raise
         if modern and identifier is not None and chat_uuid and restore_token:
+            # Claude Code shows the model structured content instead of the text.
+            answer = "\n\n".join(item["text"] for item in result["content"])
             result = {
                 **result,
                 "content": [
                     *result["content"],
                     {"type": "text", "text": f"Conversation ID: {identifier}"},
                 ],
-                "structuredContent": {"conversation_id": identifier},
+                "structuredContent": {
+                    "answer": answer,
+                    "conversation_id": identifier,
+                },
             }
         return result_from_api(result)
 

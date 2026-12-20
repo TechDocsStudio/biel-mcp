@@ -22,7 +22,8 @@ REQUEST_TIMEOUT = httpx.Timeout(
 )
 # Keep restore credentials alive beyond the longest upstream read.
 SESSION_TIMEOUT = math.ceil(API_READ_TIMEOUT_SECONDS) + 300
-KEEPALIVE_INTERVAL = 30
+# Well below the 60 seconds that clients wait for a response to start.
+HEARTBEAT_INTERVAL = 5
 PROJECT_SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 CLIENT_IDENTITY_MAX_LENGTH = 128
 

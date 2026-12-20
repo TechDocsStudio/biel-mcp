@@ -103,7 +103,7 @@ class Backend:
         )
 
 
-class HTTPTest(IsolatedAsyncioTestCase):
+class HTTPFixture(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.stack = AsyncExitStack()
         await self.stack.__aenter__()
@@ -179,6 +179,8 @@ class HTTPTest(IsolatedAsyncioTestCase):
             },
         )
 
+
+class HTTPTest(HTTPFixture):
     async def test_default_hosted_app_preserves_query_keys_and_session_only_continuation(
         self,
     ):

@@ -286,6 +286,57 @@ class SdkToolTest(IsolatedAsyncioTestCase):
         self.assertNotIn("X-Chat-Restore-Token", self.requests[0].headers)
         self.assertEqual(self.manager._store.sessions, {})
 
+    async def test_search_filter_discovery_and_invalid_arguments(self):
+        async with self.client() as client:
+            schema = (await client.list_tools()).tools[1].input_schema
+            self.assertEqual(schema["required"], ["query"])
+            self.assertFalse(schema["properties"]["include_metadata"]["default"])
+            filters = schema["$defs"]["SearchFilters"]
+            self.assertFalse(filters["additionalProperties"])
+            self.assertEqual(
+                filters["properties"]["github_thread_number"]["type"], "integer"
+            )
+            self.assertNotIn("github_repository", filters["properties"])
+            for arguments in (
+                {"include_metadata": "true"},
+                {"query": "ab", "include_metadata": True},
+                {"query": "x" * 501, "filters": {"page": 7}},
+                {"filters": {}},
+                {"filters": {"github_repository": "private/repo"}},
+                {"filters": {"github_thread_number": True}},
+                {"filters": {"page": "7"}},
+                {"filters": {"github_merged": 1}},
+                {"filters": {"github_ref_type": "sha"}},
+                {"filters": {"video_time_seconds": -1}},
+                {"filters": {"filename": "x" * 513}},
+                {"query": "*", "filters": {"github_state": "open"}},
+                {"query": "*", "include_metadata": True},
+                {
+                    "filters": {
+                        name: "x"
+                        for name in (
+                            "filename",
+                            "file_path",
+                            "sheet",
+                            "file_extension",
+                            "github_ref",
+                            "api_method",
+                            "api_path",
+                            "api_operation_id",
+                            "api_version",
+                            "language",
+                            "docs_version",
+                        )
+                    }
+                },
+            ):
+                with self.subTest(arguments=arguments):
+                    result = await client.call_tool(
+                        "biel_search", {"query": "setup", **arguments}
+                    )
+                    self.assertTrue(result.is_error)
+        self.assertEqual(self.requests, [])
+
     async def test_upstream_cancellation_propagates_and_keeps_borrowed_client_open(
         self,
     ):

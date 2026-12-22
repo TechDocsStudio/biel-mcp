@@ -84,6 +84,12 @@ class Backend:
                             "content": "Indexed full text",
                             "file_path": "client/README.md",
                             "source_type": "repository",
+                            "metadata": {
+                                "github_ref": "v2",
+                                "github_ref_type": "tag",
+                                "github_repository": "private/repo",
+                                "connector_uuid": "internal-id",
+                            },
                             "document_id": "123:signed-reference",
                         }
                     ]
@@ -329,6 +335,56 @@ class HTTPTest(HTTPFixture):
                 for request in self.backend.requests
             )
         )
+
+    async def test_search_filters_are_opt_in_and_keep_the_same_project(self):
+        filters = {
+            "file_path": "client/README.md",
+            "github_ref_type": "tag",
+            "github_ref": "v2",
+        }
+        for query, options, expected_method, search_type in (
+            ("setup", {}, "GET", "hybrid"),
+            ("setup", {"include_metadata": False}, "GET", "hybrid"),
+            ("setup", {"include_metadata": True}, "POST", "hybrid"),
+            ("setup", {"filters": filters}, "POST", "hybrid"),
+            ("*", {"filters": filters}, "POST", "keyword"),
+        ):
+            with self.subTest(options=options, query=query):
+                response = await self.modern(
+                    call("biel_search", query=query, **options)
+                )
+                result = response.json()["result"]
+                self.assertFalse(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn("123:signed-reference", text)
+                self.assertNotIn("private/repo", text)
+                self.assertNotIn("internal-id", text)
+                request = self.backend.requests[-1]
+                self.assertEqual(request.method, expected_method)
+                self.assertEqual(request.url.path, "/api/v2/projects/docs/search/")
+                self.assertEqual(
+                    request.headers["Authorization"], "Api-Key private-key"
+                )
+                self.assertEqual(request.headers["X-MCP-Transport"], "streamable_http")
+                self.assertNotIn("X-Chat-Restore-Token", request.headers)
+                if expected_method == "POST":
+                    self.assertFalse(request.url.query)
+                    self.assertEqual(
+                        json.loads(request.content),
+                        {
+                            "q": query,
+                            "url": "https://app.biel.ai",
+                            "source_types": "all",
+                            "search_type": search_type,
+                            **({"filters": filters} if "filters" in options else {}),
+                        },
+                    )
+                    self.assertIn('"github_ref": "v2"', text)
+                    self.assertIn('"file_path": "client/README.md"', text)
+                else:
+                    self.assertNotIn("Metadata:", text)
+                    self.assertEqual(request.url.params["search_type"], "hybrid")
+        self.assertEqual(self.conversations.sessions, {})
 
     async def test_legacy_continuation_identity_and_search_survive_an_instance_hop(
         self,

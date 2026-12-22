@@ -31,6 +31,7 @@ from .config import (
     REQUEST_TIMEOUT,
     UpstreamLimits,
 )
+from .search import metadata_line, validate_search_options
 
 logger = logging.getLogger("biel-mcp")
 
@@ -262,6 +263,8 @@ def validate_biel_request(
         limit = arguments.get("limit", 5)
         if type(limit) is not int or not 1 <= limit <= 20:
             return "Search limit must be an integer from 1 to 20"
+        if error := validate_search_options(arguments):
+            return error
     if mode == "get":
         document_id = arguments.get("document_id")
         if not isinstance(document_id, str) or not re.fullmatch(
@@ -286,6 +289,26 @@ def validate_biel_request(
         return "Invalid project slug"
 
     return None
+
+
+def search_recovery_hint(response) -> str:
+    if response.status_code == 405:
+        return "This server does not support search filters or source metadata."
+    if response.status_code not in (400, 409):
+        return ""
+    try:
+        code = response.json().get("code")
+    except (ValueError, AttributeError):
+        return ""
+    if code == "filters_unavailable":
+        return (
+            "Filters are unavailable for this index. Refresh sources before retrying."
+        )
+    if code == "ambiguous_match":
+        return "Several documents match. Ask for a more specific source or version."
+    if code == "invalid_filters":
+        return "Invalid search filters. Check the filter names and values."
+    return ""
 
 
 def chat_recovery_hint(response) -> str:
@@ -335,7 +358,9 @@ def format_biel_response(data: dict[str, Any]) -> str:
     return "\n".join(response_parts)
 
 
-def format_search_response(data: dict[str, Any], limit: int = 5) -> str:
+def format_search_response(
+    data: dict[str, Any], limit: int = 5, *, include_metadata: bool = False
+) -> str:
     """Return ranked source excerpts for the client to synthesize its own answer."""
     results = data["results"]
     if not isinstance(results, list):
@@ -368,7 +393,7 @@ def format_search_response(data: dict[str, Any], limit: int = 5) -> str:
         )
         parts.append(
             f"{number}. {result.get('title', '')} ({result.get('source_type', 'page')})\n"
-            f"{reference}{document_id}\n"
+            f"{reference}{document_id}{metadata_line(result) if include_metadata else ''}\n"
             f"{result.get('content') or result.get('fragment', '')}"
         )
     return "\n\n".join(parts)
@@ -616,6 +641,9 @@ async def query_biel_api(
         path_template = BIEL_DOCUMENT_PATH_TEMPLATE
     full_url = f"{base_url.rstrip('/')}{path_template.format(project_slug=project_slug, document_id=arguments.get('document_id', ''))}"
 
+    scoped_search = mode == "search" and (
+        arguments.get("filters") is not None or arguments.get("include_metadata", False)
+    )
     started = time.monotonic()
     outcome = "upstream_error"
     upstream_status = None
@@ -625,12 +653,21 @@ async def query_biel_api(
             request_kwargs = {"headers": headers}
             method = "GET" if mode in {"search", "get"} else "POST"
             if mode == "search":
-                request_kwargs["params"] = {
+                search = {
                     "q": message,
                     "url": domain or base_url,
                     "source_types": "all",
                     "search_type": "hybrid",
                 }
+                if scoped_search:
+                    method = "POST"
+                    if message.strip() == "*":
+                        search["search_type"] = "keyword"
+                    if arguments.get("filters") is not None:
+                        search["filters"] = arguments["filters"]
+                    request_kwargs["json"] = search
+                else:
+                    request_kwargs["params"] = search
             elif mode == "get":
                 request_kwargs["params"] = {
                     "url": domain or base_url,
@@ -658,7 +695,7 @@ async def query_biel_api(
                     raise ValueError("Invalid Biel.ai response")
                 if mode == "search":
                     formatted_response = format_search_response(
-                        data, arguments.get("limit", 5)
+                        data, arguments.get("limit", 5), include_metadata=scoped_search
                     )
                 elif mode == "get":
                     if data.get("document_id") != arguments["document_id"]:
@@ -693,9 +730,10 @@ async def query_biel_api(
                 )
             else:
                 error_msg = (
-                    chat_recovery_hint(response)
-                    or f"Biel.ai API returned HTTP {response.status_code}."
-                )
+                    search_recovery_hint(response)
+                    if scoped_search
+                    else chat_recovery_hint(response)
+                ) or f"Biel.ai API returned HTTP {response.status_code}."
                 if response.status_code == 403:
                     error_msg += (
                         " Check project search access and quota."

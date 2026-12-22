@@ -56,7 +56,19 @@ Call `biel_search` with a natural-language question or search terms:
 {"query": "How do I authenticate with the SDK?", "limit": 5}
 ```
 
-Search requests the API's `search_type=hybrid&source_types=all`. The REST API defaults to `search_type=keyword`, independently of the selected sources. Results include chunk text, source type, a `document_id`, and any page or sheet reference. Documents without a URL are cited by title and location. The `limit` argument controls how many chunks are returned (default 5, maximum 20).
+By default, search requests the API's `search_type=hybrid&source_types=all`. The REST API defaults to `search_type=keyword`, independently of the selected sources. Results include chunk text, source type, a `document_id`, and any page or sheet reference. Documents without a URL are cited by title and location. The `limit` argument controls how many chunks are returned (default 5, maximum 20).
+
+To narrow a search, add `filters`. For example, search for authentication in an API version or use `"*"` to look up a file on a specific tag.
+
+```json
+{"query": "authentication", "filters": {"api_version": "v2"}}
+```
+
+```json
+{"query": "*", "filters": {"file_path": "docs/setup.md", "github_ref_type": "tag", "github_ref": "v2"}}
+```
+
+Filtered results include available source metadata. Set `"include_metadata": true` to see these details on an ordinary search. If filters are unavailable, refresh your sources and retry. Biel never retries a filtered search without its filters.
 
 Use `biel_get_document` with a search result's `document_id` to read the complete indexed document without visiting its source site:
 

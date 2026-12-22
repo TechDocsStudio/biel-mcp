@@ -19,6 +19,7 @@ from .config import (
     SERVER_VERSION,
 )
 from .context import RequestContext, current_request
+from .search import SearchFilters
 from .sessions import SessionCapacityError, SessionManager
 
 AI_DESCRIPTION = (
@@ -38,6 +39,9 @@ SEARCH_DESCRIPTION = (
     "sources without generating a Biel.ai answer. Start here for documentation "
     "questions; natural-language questions or concise search terms both work. "
     "Results include ranked text chunks, source references and document IDs. "
+    "Supply filters to narrow a topic or use query '*' with a thread number, "
+    "filename, file path, API operation ID or API path for an exact lookup. "
+    "Do not silently remove filters on an error. "
     "Use biel_get_document with relevant IDs when excerpts need more context, "
     "then write your own answer and cite the sources. No automatic fallback to "
     "biel_ai; ask the user before requesting a Biel.ai-generated answer."
@@ -326,10 +330,29 @@ def create_server(
         limit: Limit = 5,
         api_key: ApiKey = "",
         domain: Domain = "",
+        filters: Annotated[
+            SearchFilters | None,
+            Field(
+                description="Match all supplied filters. Includes available source metadata."
+            ),
+        ] = None,
+        include_metadata: Annotated[
+            bool,
+            Field(
+                strict=True, description="Include available metadata without filtering."
+            ),
+        ] = False,
     ) -> CallToolResult:
         defaults = request_defaults(ctx, request_context(ctx))
         result, _, _ = await api.query_biel_search(
-            {"query": query, "limit": limit, "api_key": api_key, "domain": domain},
+            {
+                "query": query,
+                "limit": limit,
+                "api_key": api_key,
+                "domain": domain,
+                "filters": filters,
+                "include_metadata": include_metadata,
+            },
             defaults,
             client=ctx.request_context.lifespan_context,
             budget=upstream_budget,

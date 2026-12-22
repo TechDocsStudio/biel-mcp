@@ -98,6 +98,31 @@ class ConfigurationTest(TestCase):
             "No matching documentation", format_search_response({"results": []})
         )
 
+    def test_search_metadata_omits_internal_and_nested_fields(self):
+        data = {
+            "results": [
+                {
+                    "title": "Issue",
+                    "metadata": {
+                        "github_merged": False,
+                        "github_thread_number": 123,
+                        "github_repository_id": "private-id",
+                        "filename": {"private": "storage-key"},
+                    },
+                },
+                {"title": "Video", "start_ms": 0, "end_ms": 10500},
+                {"title": "Legacy result", "content": "Older content"},
+            ]
+        }
+        text = format_search_response(data, include_metadata=True)
+        self.assertIn('"github_merged": false', text)
+        self.assertIn('"github_thread_number": 123', text)
+        self.assertIn('"start_ms": 0', text)
+        self.assertIn("Older content", text)
+        self.assertNotIn("private", text)
+        self.assertNotIn("storage-key", text)
+        self.assertNotIn("Metadata:", format_search_response(data))
+
     def test_document_search_returns_full_text_and_citable_location(self):
         text = format_search_response(
             {
@@ -513,6 +538,40 @@ class UpstreamFailuresTest(IsolatedAsyncioTestCase):
             return await query_biel_ai(
                 {"message": "private question", "project_slug": "docs"}, client=client
             )
+
+    async def test_search_errors_never_retry_as_an_unfiltered_search_or_chat(self):
+        for status, code, hint in (
+            (400, "invalid_filters", "Invalid search filters"),
+            (409, "filters_unavailable", "Refresh sources"),
+            (409, "ambiguous_match", "more specific source"),
+            (405, None, "does not support"),
+        ):
+            with self.subTest(code=code):
+                requests = []
+
+                def fail(request):
+                    requests.append(request)
+                    return httpx.Response(
+                        status, json={"code": code, "error": "private-detail"}
+                    )
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(fail)
+                ) as client:
+                    result, _, _ = await query_biel_search(
+                        {
+                            "query": "*",
+                            "project_slug": "docs",
+                            "filters": {"github_thread_number": 123},
+                        },
+                        client=client,
+                    )
+                self.assertTrue(result["isError"])
+                self.assertIn(hint, result["content"][0]["text"])
+                self.assertNotIn("private-detail", str(result))
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0].method, "POST")
+                self.assertTrue(requests[0].url.path.endswith("/search/"))
 
     async def test_search_http_errors_and_timeouts_are_marked_as_tool_failures(self):
         for code in (403, 404, 429, 500):

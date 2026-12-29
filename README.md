@@ -7,11 +7,11 @@
   <h3>Give AI assistants context from technical documentation</h3>
 </div>
 
-[Biel.ai](https://biel.ai) turns technical documentation into answers for users and context for AI agents, with links back to the sources. This MCP server connects Claude Code, Codex, Grok Build (formerly Cursor), and other compatible clients to documentation indexed in a Biel.ai project.
+[Biel.ai](https://biel.ai) turns technical documentation into answers for users and context for AI agents, with links back to the sources. This MCP server connects Claude Code, Codex, Grok Build, and other compatible clients to documentation indexed in a Biel.ai project.
 
 The usual workflow is to search for relevant content, retrieve indexed documents when more context is needed, and answer in the calling AI assistant. Biel.ai can also generate an answer when you explicitly request one. Check the retrieved content and references when using a generated answer.
 
-![The former Cursor interface showing a Docusaurus installation guide retrieved through Biel.ai MCP](./demo.png)
+![A Docusaurus installation guide retrieved through Biel.ai MCP](./demo.png)
 
 > Requires a Biel.ai account, indexed sources, and hosted MCP enabled on a plan that includes it. [Create an account](https://app.biel.ai/accounts/signup/) and follow the [MCP setup guide](https://docs.biel.ai/integrations/mcp-server).
 
@@ -25,7 +25,7 @@ Open your project in Biel.ai, go to **Settings** > **MCP**, enable the MCP serve
 
 In the Biel.ai widget, click **More options** (`⋯`). Choose your client under **Use these docs in**.
 
-- **Grok Build** and **Copilot (VS code)** start MCP setup in the editor. Older widget versions show **Cursor** for Grok Build.
+- **Grok Build** and **Copilot (VS code)** start MCP setup in the editor.
 - **Claude Code** and **Codex** copy a setup command. Run it in your terminal.
 
 If you don't see the widget or the editor doesn't open, [configure the connection manually](https://docs.biel.ai/integrations/mcp-server#manual-configuration) using your project endpoint.

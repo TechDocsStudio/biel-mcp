@@ -10,7 +10,8 @@ from uuid import UUID
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, ToolAnnotations
-from pydantic import Field
+from pydantic import Field, StrictStr
+from pydantic.json_schema import SkipJsonSchema
 
 from . import api
 from .config import (
@@ -62,13 +63,8 @@ ApiKey = Annotated[
         description="API key for the Biel.ai request (optional)",
     ),
 ]
-Domain = Annotated[
-    str,
-    Field(
-        strict=True,
-        description="Domain URL if Allowed domains is enabled (optional)",
-    ),
-]
+# Older clients can still send a domain, but new clients should not request one.
+LegacyDomain = SkipJsonSchema[StrictStr]
 Limit = Annotated[int, Field(strict=True, ge=1, le=20)]
 
 
@@ -183,7 +179,7 @@ def create_server(
             ),
         ],
         api_key: ApiKey = "",
-        domain: Domain = "",
+        domain: LegacyDomain = "",
         metadata: Annotated[
             str,
             Field(
@@ -329,7 +325,7 @@ def create_server(
         ],
         limit: Limit = 5,
         api_key: ApiKey = "",
-        domain: Domain = "",
+        domain: LegacyDomain = "",
         filters: Annotated[
             SearchFilters | None,
             Field(
@@ -381,7 +377,7 @@ def create_server(
         ] = "",
         limit: Limit = 20,
         api_key: ApiKey = "",
-        domain: Domain = "",
+        domain: LegacyDomain = "",
     ) -> CallToolResult:
         defaults = request_defaults(ctx, request_context(ctx))
         result, _, _ = await api.query_biel_document(

@@ -22,14 +22,10 @@
     },
     {
       "type": "sse",
-      "url": "https://mcp.biel.ai/sse?project_slug={project_slug}&domain={domain}",
+      "url": "https://mcp.biel.ai/sse?project_slug={project_slug}",
       "variables": {
         "project_slug": {
           "description": "Your project's slug from the Biel.ai dashboard (app.biel.ai)",
-          "isRequired": true
-        },
-        "domain": {
-          "description": "Your documentation site URL, e.g. https://docs.example.com",
           "isRequired": true
         }
       }

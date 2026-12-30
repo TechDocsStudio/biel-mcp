@@ -106,6 +106,27 @@ class SdkToolTest(IsolatedAsyncioTestCase):
             client_info=Implementation(name="Test editor", version="1.2"),
         )
 
+    async def test_legacy_domain_is_validated_but_omitted_from_discovery(self):
+        async with self.client() as client:
+            for tool in (await client.list_tools()).tools:
+                self.assertNotIn("domain", tool.input_schema["properties"])
+            for name, arguments in (
+                ("biel_ai", {"message": "First"}),
+                ("biel_search", {"query": "Setup"}),
+                ("biel_get_document", {"document_id": "123:signed-reference"}),
+            ):
+                with self.subTest(tool=name):
+                    result = await client.call_tool(
+                        name, {**arguments, "domain": "https://docs.example.com"}
+                    )
+                    self.assertFalse(result.is_error, result)
+                    count = len(self.requests)
+                    rejected = await client.call_tool(
+                        name, {**arguments, "domain": False}
+                    )
+                    self.assertTrue(rejected.is_error)
+                    self.assertEqual(len(self.requests), count)
+
     async def test_direct_sdk_factory_reports_unknown_transport_for_all_tools(self):
         self.bound.defaults["mcp_transport"] = "sse"
         async with self.client() as client:

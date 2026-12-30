@@ -11,7 +11,7 @@ Connects AI tools to a product's documentation indexed by Biel.ai. Three tools a
 Ask the user for:
 
 1. Their **Biel.ai project slug** (found in the dashboard at https://app.biel.ai under the project). If they do not have an account, they can start a trial at https://app.biel.ai/accounts/signup/ and add their documentation URL as a source.
-2. The **complete MCP endpoint** from **Settings** > **MCP**, including an allowed `domain` when the project restricts domains. Enable MCP and save before copying it.
+2. The **MCP endpoint** from **Settings** > **MCP**. Enable MCP and save before copying it.
 3. An **API key**, only if the project is private (public projects do not need a key).
 
 ## Installation (recommended: Streamable HTTP)
@@ -89,7 +89,7 @@ Keep conversation IDs in the current user's conversation. Search and document re
 - **421 or an Origin rejection**: ask the self-hosted operator to configure the actual Host name and browser Origin in the allowlists. Explicit allowlists are optional and must match the deployment.
 - **429 or 413**: the server rejected an admission, session or input-size limit. Reduce input or concurrency and follow `Retry-After` when supplied.
 - **Legacy SSE unavailable**: use Streamable HTTP. SSE remains enabled by default. An operator may disable it or explicitly configure stream limits.
-- **403**: check project access, private-project key permissions, allowed domains, and usage limits. Do not assume every access error means the project is private.
+- **403**: confirm MCP is enabled and check project access, private-project key permissions, and usage limits.
 - **Empty or unhelpful answers**: the project may not have finished indexing. Check the project's sync status in the dashboard.
 
 See the [full MCP documentation](https://docs.biel.ai/integrations/mcp-server).

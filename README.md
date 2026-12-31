@@ -70,13 +70,13 @@ In **Settings** > **MCP**, copy your project’s **MCP endpoint**. Replace the s
 
 | Server | Example endpoint |
 | --- | --- |
-| Hosted | `https://mcp.biel.ai/v2/demo123456/mcp?metadata=mcp` |
-| Local | `http://127.0.0.1:7832/v2/demo123456/mcp?metadata=mcp` |
+| Hosted | `https://app.biel.ai/mcp/demo123456?metadata=mcp` |
+| Local | `http://127.0.0.1:7832/mcp/demo123456?metadata=mcp` |
 
 Add the local URL to your client as a **Streamable HTTP** server. For example, the following command adds the server to Codex. Replace the example URL with your local project URL.
 
 ```sh
-codex mcp add product-docs --url "http://127.0.0.1:7832/v2/demo123456/mcp?metadata=mcp"
+codex mcp add product-docs --url "http://127.0.0.1:7832/mcp/demo123456?metadata=mcp"
 ```
 
 If your client runs on another machine, [deploy an HTTPS endpoint](./docs/deployment.md) it can reach.
